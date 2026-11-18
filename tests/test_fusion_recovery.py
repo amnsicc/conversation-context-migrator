@@ -15,17 +15,20 @@ import test_inheritance_events as inherit
 
 class RecoveryTests(unittest.TestCase):
     receipt = inherit.InheritanceEventTests.receipt
-    def core_source(self, t):
+    def core_source(self, t, previous=None):
         store = t.store
-        coverage = dict(unit_model='incremental_v1', start='SYNTHETIC:U1', end='SYNTHETIC:U10',
-                        previous_successful_anchor=None, previous_unit_id=None, previous_compaction=None,
-                        original_visibility='SYNTHETIC')
+        coverage = dict(unit_model='incremental_v1',
+                        start='SYNTHETIC:U11' if previous else 'SYNTHETIC:U1',
+                        end='SYNTHETIC:U20' if previous else 'SYNTHETIC:U10',
+                        previous_successful_anchor=previous['anchor'] if previous else None,
+                        previous_unit_id=previous['unit_id'] if previous else None,
+                        previous_compaction=None, original_visibility='SYNTHETIC')
         batch = store.execute('begin', coverage_file=t.jsonfile('cover.json', coverage))['batch_id']
         meta = dict(chat=dict(title='SYNTHETIC', summary='SYNTHETIC', tags=[], keywords=[]),
                     stage=dict(summary='SYNTHETIC', tags=[]), handover=dict(summary='SYNTHETIC', tags=[]),
                     materials=[], material_ids=[], topic_handling=[], source_refs=['SYNTHETIC:U1'])
         t.batch = batch
-        t.save('SYNTHETIC', metadata=t.jsonfile('meta.json', meta))
+        t.save(coverage['end'], metadata=t.jsonfile('meta.json', meta))
         snap = store.execute('prepare-publication', batch=batch)['candidates']
         for role in ('stage', 'handover'):
             report = dict(thread_id=t.thread, batch_id=batch, content_hash=snap['content_hash'],
@@ -77,6 +80,7 @@ class RecoveryTests(unittest.TestCase):
         batch = self.core_source(t)
         t.store.execute('publish', batch=batch)
         self.source = t.store
+        self.source_fixture = t
 
     def test_each_target_fault_before_and_after_complete_or_rollback(self):
         self.shared_source()
@@ -177,6 +181,62 @@ else:
                 held.seek(0)
                 msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
             self.assertTrue(future.result(timeout=2))
+
+    def test_pending_distillation_rechecks_bound_main_reports(self):
+        store, act, recover, targets, read_journal = self.trial('distill')
+        state = store.load()
+        report = store.home / state['reviews']['stage']['path']
+        real_write = store.write
+
+        def fail(path, data):
+            if path == store.root / targets[1]:
+                raise OSError('SYNTHETIC interrupt after fixed unit')
+            real_write(path, data)
+
+        with patch.object(store, 'write', side_effect=fail), self.assertRaises(OSError):
+            act()
+        journal = read_journal()
+        original = report.read_bytes()
+        modified = dict(json.loads(original), verdict='insufficient')
+        report.write_bytes(base.module.encode(modified))
+        with self.assertRaisesRegex(base.StoreError, 'Evidence file missing/changed'):
+            recover(journal['transaction_ref'], 'complete')
+        self.assertEqual(journal, read_journal())
+        self.assertIsNone(store.load()['published_anchor'])
+        self.assertEqual(json.loads(report.read_bytes())['verdict'], 'insufficient')
+        report.write_bytes(original)
+        self.assertEqual(recover(journal['transaction_ref'], 'complete')['status'], 'committed')
+
+    def test_rolled_back_receipt_can_register_after_handover_version_changes(self):
+        self.shared_source()
+        store, act, recover, targets, read_journal = self.trial('inherit')
+        original = self.source.load()['publications'][-1]
+        late_receipt, late_instruction = self.receipt(self.source, 'SYNTHETIC-late')
+        real_write = store.write
+
+        def fail(path, data):
+            if path == store.root / targets[1]:
+                raise OSError('SYNTHETIC interrupt after immutable event')
+            real_write(path, data)
+
+        with patch.object(store, 'write', side_effect=fail), self.assertRaises(OSError):
+            act()
+        journal = read_journal()
+        event = json.loads((store.root / targets[0]).read_bytes())
+        recover(journal['transaction_ref'], 'rollback')
+        Path(event['delivery_ref']).unlink()
+        batch = self.core_source(self.source_fixture, original)
+        successor = self.source.execute('publish', batch=batch)['publication']
+        self.assertNotEqual(original['formal_hashes']['接手单元.md'], successor['formal_hashes']['接手单元.md'])
+        newest_bytes = (self.source.home / '接手单元.md').read_bytes()
+        result = act()
+        for field in ('source_sha256', 'source_unit_id', 'actual_range', 'delivered_hash'):
+            self.assertEqual(result['event'][field], event[field])
+        self.assertTrue(act()['already_recorded'])
+        late = store.commit_inheritance(late_receipt, 'SYNTHETIC-late', late_instruction)
+        self.assertEqual(late['event']['source_sha256'], event['source_sha256'])
+        self.assertNotEqual(late['event']['source_sha256'], successor['formal_hashes']['接手单元.md'])
+        self.assertEqual((self.source.home / '接手单元.md').read_bytes(), newest_bytes)
 
     def test_pending_distillation_waits_for_compaction_ack_after_state_write(self):
         for mode in ('complete', 'rollback'):

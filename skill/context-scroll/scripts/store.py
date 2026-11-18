@@ -1025,7 +1025,7 @@ class Store:
                         for k in ('message_ref', 'user_text')), 'User revision instruction required')
             self.record_hash(instruction, self.batch_dir(s['batch_id']) / ('instruction-' + uuid.uuid4().hex + '.json'))
 
-    def evidence(self, s, value, kind):
+    def evidence(self, s, value, kind, *, check_current_baseline=True):
         require(value.get('thread_id') == self.thread and value.get('batch_id') == s['batch_id'],
                 'Evidence thread/batch mismatch', 3)
         require(value.get('content_hash') == self.verify_candidate(s)['content_hash'], 'Evidence is stale', 3)
@@ -1034,8 +1034,9 @@ class Store:
         # No inference from prose containing the word "pass". The caller attests provenance.
         if s.get('unit_model') == 'incremental_v1':
             require(s.get('publication_plan'), 'Freeze all artifacts before review or approval', 3)
-            require(s['publication_plan']['baseline'] == self.catalog_baseline()[1],
-                    'Publication baseline changed; prepare and review again', 3)
+            if check_current_baseline:
+                require(s['publication_plan']['baseline'] == self.catalog_baseline()[1],
+                        'Publication baseline changed; prepare and review again', 3)
             if kind == 'review':
                 self.check_artifact_coverage(s, value)
         if kind == 'approval':
@@ -1058,13 +1059,13 @@ class Store:
         require(path.is_file() and digest(path.read_bytes()) == record['sha256'], 'Evidence file missing/changed', 3)
         return read_json(path)
 
-    def passing_reviews(self, s):
+    def passing_reviews(self, s, *, check_current_baseline=True):
         require(set(s['reviews']) == {'stage', 'handover'}, 'Two reviews required', 3)
         ids = []
         supporting_ids = []
         for role, rec in s['reviews'].items():
             review = self.check_record(rec)
-            self.evidence(s, review, 'review')
+            self.evidence(s, review, 'review', check_current_baseline=check_current_baseline)
             require(review['role'] == role and review['verdict'] == 'pass', 'Both reviews must pass', 3)
             ids.append(review['reviewer_id'])
             if s.get('unit_model'):
@@ -1465,14 +1466,17 @@ class Store:
         require(entry is not None, 'Receipt source chat is not registered', 3)
         unit_id, material_version = receipt.get('source_unit_id'), receipt.get('material_version')
         require((unit_id is None) != (material_version is None), 'Specify one source unit or material version')
+        frozen_source = None
         if unit_id is not None:
             require(mode != 'direct_image', 'Direct images require a registered image material', 3)
             catalog.match(unit_id, catalog.TOKEN, 'source unit ID')
             units = entry['distill_units'] + ([entry['handover']] if entry['handover'] else [])
             unit = next((u for u in units if u['unit_id'] == unit_id), None)
-            require(unit is not None, 'Unknown source unit version', 3)
-            expected_path = source.safe(source.root / unit['path'])
-            expected_hash = unit['sha256']
+            if unit is None:
+                expected_path, expected_hash, frozen_source = self.historical_handover(source, unit_id)
+            else:
+                expected_path = source.safe(source.root / unit['path'])
+                expected_hash = unit['sha256']
         else:
             version = catalog.obj(material_version, 'material version')
             material = next((m for m in source_catalog['materials']
@@ -1488,6 +1492,7 @@ class Store:
         source_path = Path(catalog.absolute(receipt.get('source_path'), 'source path'))
         require(catalog.path_key(str(expected_path)) == catalog.path_key(str(source_path)) and
                 expected_hash == receipt['source_sha256'], 'Source version or path mismatch', 3)
+        source_path = frozen_source or source_path
         require(source_path.is_file(), 'Delivery source missing', 3)
         if mode == 'direct_text' or actual['kind'] == 'lines':
             data = source_path.read_bytes()
@@ -1516,7 +1521,43 @@ class Store:
                         'Delegated summary payload or source range mismatch', 3)
         require(source.catalog_baseline()[1] == source_baseline and not source.pending(),
                 'Source catalog changed during verification', 3)
-        return source, project_id, digest(evidence_data)
+        return source.project, project_id, digest(evidence_data)
+
+    def historical_handover(self, source, unit_id):
+        state = source.load()
+        publications = state['publications'] if state else []
+        publication = next((p for p in publications if 'handover-' + p['batch_id'] == unit_id), None)
+        require(publication is not None and publication.get('unit_model') == 'incremental_v1',
+                'Unknown source unit version', 3)
+        journal = source.read_fusion_journal('distill', publication['batch_id'])
+        require(journal['status'] == 'committed', 'Historical handover publication is incomplete', 3)
+        source.verify_fusion_terminal(journal)
+        operation = journal['operations'][1]
+        return (source.safe(source.root / operation['target']), operation['after'],
+                source.safe(source.root / operation['snapshot']))
+
+    @staticmethod
+    def check_event_retry(event, event_id, receipt, instruction, reserved):
+        require(event.get('event_id') == event_id and
+                encode({k: v for k, v in event.items() if k not in reserved}) == encode(receipt) and
+                encode(event['instruction']) == encode(instruction),
+                'Event ID conflicts with an earlier delivery', 3)
+
+    def prior_inheritance_delivery(self, event_id, receipt, instruction, reserved):
+        directory = self.safe(self.home / '.继承/transactions')
+        for path in sorted(directory.glob('*/journal.json')):
+            journal = self.read_fusion_journal('inherit', path.parent.name)
+            if journal['event_id'] != event_id or journal['status'] != 'rolled_back':
+                continue
+            self.verify_fusion_terminal(journal)
+            operation = journal['operations'][0]
+            snapshot = self.safe(self.root / operation['snapshot'])
+            require(self.file_hash(snapshot) == operation['after'], 'Prior verified event snapshot missing/changed', 3)
+            event = read_json(snapshot)
+            self.check_event_retry(event, event_id, receipt, instruction, reserved)
+            project_root = Path(catalog.absolute(event['registered_source_root'], 'registered source root'))
+            return project_root, catalog.check_key(event['source_chat_key']).partition(':')[0], event['delivery_evidence_sha256']
+        return None
 
     def commit_inheritance(self, receipt, event_id, instruction):
         try:
@@ -1531,7 +1572,7 @@ class Store:
             catalog.string(instruction.get(field), field)
         catalog.match(event_id, catalog.TOKEN, 'event ID')
         reserved = {'event_id', 'receiver_chat_key', 'recorded_at', 'instruction_ref', 'instruction',
-                    'delivery_evidence_sha256', 'transaction_ref', 'schema_version'}
+                    'delivery_evidence_sha256', 'transaction_ref', 'schema_version', 'registered_source_root'}
         require(not reserved.intersection(receipt), 'Receipt cannot supply event fields')
         with self.locked():
             require(not self.pending(), 'Pending project transaction must be recovered first', 3)
@@ -1540,9 +1581,7 @@ class Store:
             event_path = self.event_path(event_id)
             if event_path.exists():
                 event = read_json(event_path)
-                require(encode({k: v for k, v in event.items() if k not in reserved}) == encode(receipt) and
-                        encode(event['instruction']) == encode(instruction),
-                        'Event ID conflicts with an earlier delivery', 3)
+                self.check_event_retry(event, event_id, receipt, instruction, reserved)
                 journal = self.read_fusion_journal('inherit', event['transaction_ref'])
                 require(journal['status'] == 'committed' and journal['event_id'] == event_id,
                         'Existing event lacks a committed transaction', 3)
@@ -1554,7 +1593,9 @@ class Store:
                 return {'status': 'recorded', 'event': event, 'edge': edge, 'already_recorded': True}
             if value is None:
                 value = self.new_catalog()
-            source, source_id, evidence_hash = self.check_inheritance_delivery(receipt, instruction)
+            source_root, source_id, evidence_hash = (
+                self.prior_inheritance_delivery(event_id, receipt, instruction, reserved)
+                or self.check_inheritance_delivery(receipt, instruction))
             updated = now()
             existed = any(c['thread_id'] == self.thread for c in value['chats'])
             if not existed:
@@ -1562,16 +1603,16 @@ class Store:
                         self.file_hash(self.home / '接手单元.md') is None,
                         'Receiver has untracked formal files', 3)
             chat = self.chat_entry(value, updated)
-            same_project = catalog.path_key(str(source.project)) == catalog.path_key(str(self.project))
+            same_project = catalog.path_key(str(source_root)) == catalog.path_key(str(self.project))
             require(same_project == (source_id == value['project_id']), 'Project identity conflicts with known root', 3)
             if not same_project:
                 known = next((p for p in value['known_projects'] if p['project_id'] == source_id), None)
                 if known:
-                    require(catalog.path_key(known['root']) == catalog.path_key(str(source.project)),
+                    require(catalog.path_key(known['root']) == catalog.path_key(str(source_root)),
                             'Source project root changed', 3)
                 else:
-                    value['known_projects'].append({'project_id': source_id, 'root': str(source.project),
-                        'catalog_path': str(source.root / '.状态/catalog.json'),
+                    value['known_projects'].append({'project_id': source_id, 'root': str(source_root),
+                        'catalog_path': str(source_root / '上下文维护/.状态/catalog.json'),
                         'source_ref': receipt['delivery_ref']})
             source_key, receiver = receipt['source_chat_key'], chat['chat_key']
             edge = next((e for e in value['edges'] if
@@ -1587,7 +1628,8 @@ class Store:
             ref = 'i-' + uuid.uuid4().hex
             event = dict(receipt, schema_version='read-event-1', event_id=event_id, receiver_chat_key=receiver,
                          instruction_ref=instruction['message_ref'], instruction=instruction, recorded_at=updated,
-                         transaction_ref=ref, delivery_evidence_sha256=evidence_hash)
+                         transaction_ref=ref, delivery_evidence_sha256=evidence_hash,
+                         registered_source_root=str(source_root))
             outputs = catalog.render_directories(value, receiver)
             outputs['.状态/catalog.json'] = encode(value)
             baseline = self.planned_baseline(value, outputs, 'inherit', ref)
@@ -1813,9 +1855,18 @@ class Store:
                 draft = read_json(self.safe(self.root / ops[-1]['backup']))
                 final = read_json(self.safe(self.root / ops[-1]['snapshot']))
                 snap = self.verify_candidate(draft)
-                require(snap['content_hash'] == journal['content_hash'] and
-                        draft['approval'] and self.check_record(draft['approval'])['content_hash'] == journal['content_hash'],
+                require(snap['content_hash'] == journal['content_hash'] and draft['approval'],
                         'Transaction snapshot lacks the bound approved content', 3)
+                baseline_op = ops[pos + 3]
+                reviewed_baseline = None
+                if baseline_op['before'] is not None:
+                    old = read_json(self.safe(self.root / baseline_op['backup']))
+                    reviewed_baseline = {'sha256': baseline_op['before'], 'revision': old['revision']}
+                require(snap['publication_plan']['baseline'] == reviewed_baseline,
+                        'Transaction snapshots differ from the reviewed baseline', 3)
+                self.passing_reviews(draft, check_current_baseline=False)
+                approval = self.check_record(draft['approval'])
+                self.evidence(draft, approval, 'approval', check_current_baseline=False)
                 require([(a['target'], a['sha256']) for a in snap['publication_plan']['artifacts'] if a['target']] ==
                         [(o['target'], o['after']) for o in ops[:5]],
                         'Transaction snapshot differs from approved artifacts', 3)
