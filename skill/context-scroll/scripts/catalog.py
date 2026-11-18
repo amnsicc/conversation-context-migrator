@@ -163,10 +163,12 @@ def validate_catalog(value):
     unique([(m['material_id'], m['version_id']) for m in materials], 'material version')
     material_ids = {m['material_id'] for m in materials}
     sources = {}
+    source_ids = {}
     for material in materials:
         source = path_key(material['source_path'])
-        previous = sources.setdefault(material['material_id'], source)
-        check(previous == source, 'Material identity cannot change source path')
+        material_id = material['material_id']
+        check(sources.setdefault(material_id, source) == source, 'Material identity cannot change source path')
+        check(source_ids.setdefault(source, material_id) == material_id, 'Source path has another material identity')
     chats = array(c.get('chats'), 'chats')
     keys, unit_ids = [], []
     for chat in chats:
@@ -182,7 +184,7 @@ def validate_catalog(value):
         for field in ('tags', 'keywords', 'material_ids', 'pending_since_publication'):
             entries = strings(chat.get(field), field)
             if field == 'material_ids':
-                check(set(entries) <= material_ids, 'Unknown attached material')
+                check(unique(entries, 'attached material') <= material_ids, 'Unknown attached material')
             elif field == 'pending_since_publication':
                 unique(entries, field)
                 for event in entries:
@@ -204,7 +206,7 @@ def validate_catalog(value):
         obj(edge, 'relationship')
         source = check_key(edge.get('source_chat_key'))
         receiver = check_key(edge.get('receiver_chat_key'))
-        check(any(k in local_keys for k in (source, receiver)), 'Relationship has no local chat')
+        check(receiver in local_keys, 'Relationship must belong to the receiving project')
         for k in (source, receiver):
             party = k.partition(':')[0]
             check(k in local_keys or party in projects, 'Unknown relationship endpoint')

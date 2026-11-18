@@ -1,3 +1,4 @@
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -50,6 +51,16 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual([m['sha256'] for m in result['materials']], ['0' * 64, '1' * 64])
         self.assertEqual(result['materials'][0]['participation']['level'], 'deep')
         self.assertEqual(result['materials'][0]['validity']['status'], 'superseded')
+        chat = data['chats'][0]
+        chat['material_ids'].append(material['material_id'])
+        with self.assertRaises(ValueError):
+            validate_catalog(data)
+        chat['material_ids'].pop()
+        alias = path.swapcase() if os.name == 'nt' else str(Path.cwd() / 'alias' / '..' / Path(path).name)
+        data['materials'].append(dict(material, material_id='SYNTHETIC-alias', source_path=alias))
+        with self.assertRaises(ValueError):
+            validate_catalog(data)
+        data['materials'].pop()
         material['bytes'] = True
         with self.assertRaises(ValueError):
             validate_catalog(data)

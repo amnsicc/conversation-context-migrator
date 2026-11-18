@@ -1,4 +1,5 @@
 """SYNTHETIC fault injection across the exact 0.3 write targets."""
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 import json
 import os
 from pathlib import Path
@@ -152,6 +153,70 @@ else:
                         expected = [op['after'] for op in journal['operations']] if mode == 'complete' else before
                         self.assertEqual([store.file_hash(store.root / target) for target in targets], expected)
                         self.assertFalse(store.pending())
+
+    @unittest.skipUnless(os.name == 'nt', 'Windows byte-range locking')
+    def test_contender_can_wait_on_empty_project_lock(self):
+        import msvcrt
+        t = self.new_fixture()
+        path = t.store.root / '.locks/project.lock'
+        path.parent.mkdir(parents=True)
+
+        def contender():
+            with t.store.locked():
+                return True
+
+        with ThreadPoolExecutor(max_workers=1) as pool, path.open('a+b') as held:
+            msvcrt.locking(held.fileno(), msvcrt.LK_NBLCK, 1)
+            future = pool.submit(contender)
+            try:
+                with self.assertRaises(TimeoutError):
+                    future.result(timeout=0.3)
+            finally:
+                held.seek(0)
+                msvcrt.locking(held.fileno(), msvcrt.LK_UNLCK, 1)
+            self.assertTrue(future.result(timeout=2))
+
+    def test_pending_distillation_waits_for_compaction_ack_after_state_write(self):
+        for mode in ('complete', 'rollback'):
+            with self.subTest(mode=mode):
+                store, act, recover, targets, read_journal = self.trial('distill')
+                real_write = store.write
+
+                def fail(path, data):
+                    real_write(path, data)
+                    if path == store.root / targets[-1]:
+                        raise OSError('SYNTHETIC interrupt after state write')
+
+                with patch.object(store, 'write', side_effect=fail), self.assertRaises(OSError):
+                    act()
+                self.assertEqual(store.load()['status'], 'published')
+                journal = read_journal()
+                ref = journal['transaction_ref']
+                store.queue_compaction(dict(hook_event_name='PostCompact', turn_id='SYNTHETIC-turn', trigger='auto'),
+                                       'SYNTHETIC-marker')
+                with self.assertRaisesRegex(base.StoreError, 'Compaction interrupted'):
+                    recover(ref, mode)
+                self.assertEqual(store.execute('status')['interruption']['status'], 'awaiting_user')
+                instruction = self.t.jsonfile('SYNTHETIC-ack.json', dict(
+                    decision='resume_after_compaction', message_ref='SYNTHETIC:ack', user_text='SYNTHETIC resume'))
+                store.execute('ack-interruption', batch=ref, instruction_file=instruction)
+                result = recover(ref, mode)
+                self.assertEqual(result['status'], 'committed' if mode == 'complete' else 'rolled_back')
+                self.assertFalse(store.pending())
+
+    def test_terminal_inheritance_recovery_refuses_mutable_external_edit(self):
+        self.shared_source()
+        store, act, recover, targets, read_journal = self.trial('inherit')
+        act()
+        journal = read_journal()
+        ref = journal['transaction_ref']
+        self.assertTrue(recover(ref, 'complete')['already_recovered'])
+        directory = store.root / targets[1]
+        directory.write_bytes(b'SYNTHETIC external edit')
+        with self.assertRaisesRegex(base.StoreError, 'directory changed'):
+            recover(ref, 'complete')
+        self.assertEqual(directory.read_bytes(), b'SYNTHETIC external edit')
+        self.assertEqual(journal, read_journal())
 
     def test_rolled_back_inheritance_can_register_the_same_receipt_again(self):
         self.shared_source()

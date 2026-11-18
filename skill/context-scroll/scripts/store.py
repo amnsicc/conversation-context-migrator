@@ -78,9 +78,8 @@ def lock_file(path, timeout=3):
     # OS releases locks on process death; the persistent lock file is not a stale lock.
     f = path.open('a+b')
     try:
-        if f.seek(0, 2) == 0:
-            f.write(b'0')
-            f.flush()
+        # Byte-range locks can cover the first byte of an empty file. No contender
+        # writes an initializer while another process holds that byte.
         deadline = time.monotonic() + timeout
         while True:
             try:
@@ -262,6 +261,18 @@ class Store:
             return False
         if s['status'] not in ('published', 'cancelled'):
             return True
+        if s.get('unit_model') == 'incremental_v1':
+            batch = s['batch_id']
+            path = self.fusion_location('distill', batch) / 'journal.json'
+            if not self.safe(path).is_file():
+                require(not any(p['batch_id'] == batch for p in s['publications']),
+                        'Published distillation has no journal', 3)
+                return False
+            journal = self.read_fusion_journal('distill', batch)
+            if journal['status'] == 'pending':
+                return True
+            self.verify_fusion_terminal(journal)
+            return False
         if self.thread not in self.transaction_issues():
             return False
         journal = read_json(self.safe(self.journal_path))
@@ -1818,6 +1829,15 @@ class Store:
         self.verify_fusion_terminal(journal)
         require(journal['status'] == ('committed' if mode == 'complete' else 'rolled_back'),
                 'Transaction already finished in another direction', 3)
+        require(not self.pending(), 'Resolve incomplete project transactions before verifying a terminal outcome', 3)
+        value, _ = self.catalog_baseline()
+        registered = value and any(chat['thread_id'] == self.thread for chat in value['chats'])
+        if journal['status'] == 'committed':
+            require(registered, 'Committed transaction has no current catalog entry', 3)
+        elif not registered:
+            require(self.file_hash(self.home / '对话目录.md') is None and
+                    self.file_hash(self.home / '接手单元.md') is None,
+                    'Rolled-back chat directory or handover was edited externally', 3)
         return {'status': journal['status'], 'kind': kind, 'transaction_ref': ref, 'already_recovered': True}
 
     def planned_baseline(self, value, outputs, kind, ref):
