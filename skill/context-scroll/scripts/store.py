@@ -235,6 +235,7 @@ class Store:
         return found
 
     def scan_fusion_transactions(self, folder, found):
+        owned = set()
         for kind, parent, layout in (
             ('distill', '.候选', '*/.发布快照'),
             ('inherit', '.继承/transactions', '*'),
@@ -251,6 +252,17 @@ class Store:
                     found[folder.name] = f'{kind} pending recovery: {ref}'
                 else:
                     peer.verify_fusion_terminal(journal)
+                if journal['status'] != 'rolled_back':
+                    op = journal['operations'][0]
+                    owned.add(op['target'])
+                    if journal['status'] == 'pending':
+                        require(peer.file_hash(peer.root / op['target']) in (op['before'], op['after']),
+                                'Pending immutable target was edited externally', 3)
+        for parent, pattern in (('蒸馏单元', '蒸馏-*.md'), ('.继承/events', 'e-*.json')):
+            for path in self.safe(folder / parent).glob(pattern):
+                self.safe(path)
+                require(path.relative_to(self.root).as_posix() in owned,
+                        'Formal immutable target has no journal: ' + path.name, 3)
 
     def pending(self):
         return list(self.transaction_issues())

@@ -110,12 +110,15 @@ def validate_material(value):
     check(isinstance(m.get('known_scope'), (dict, str)), 'Invalid known_scope')
     participation = obj(m.get('participation'), 'participation')
     check(participation.get('level') in ('deep', 'focused', 'incidental', 'unknown'), 'Invalid participation level')
-    strings(participation.get('facts'), 'participation facts')
-    strings(participation.get('source_refs'), 'participation sources')
+    facts = strings(participation.get('facts'), 'participation facts')
+    sources = strings(participation.get('source_refs'), 'participation sources')
+    check(participation['level'] == 'unknown' or facts and sources,
+          'Participation level requires facts and source references')
     validity = obj(m.get('validity'), 'validity')
     check(validity.get('status') in ('current', 'superseded', 'retracted', 'unknown'), 'Invalid material validity')
     string(validity.get('reason'), 'validity reason')
-    strings(validity.get('source_refs'), 'validity sources')
+    references = strings(validity.get('source_refs'), 'validity sources')
+    check(validity['status'] == 'unknown' or references, 'Material validity requires source references')
     for option in array(m.get('read_options'), 'read_options'):
         obj(option, 'read option')
     for estimate in array(m.get('cost_estimates'), 'cost_estimates'):

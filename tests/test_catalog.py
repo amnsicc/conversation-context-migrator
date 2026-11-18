@@ -61,6 +61,17 @@ class CatalogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_catalog(data)
         data['materials'].pop()
+        for missing in ('facts', 'source_refs'):
+            with self.subTest(missing=missing):
+                saved = material['participation'][missing]
+                material['participation'][missing] = []
+                try:
+                    with self.assertRaisesRegex(ValueError, 'Participation'):
+                        validate_catalog(data)
+                finally:
+                    material['participation'][missing] = saved
+        material['participation'] = dict(level='unknown', facts=[], source_refs=[])
+        self.assertEqual(validate_catalog(data)['materials'][0]['participation']['level'], 'unknown')
         material['bytes'] = True
         with self.assertRaises(ValueError):
             validate_catalog(data)

@@ -315,7 +315,15 @@ else:
                     receipt, instruction = self.receipt(self.source, 'another')
                     with self.assertRaisesRegex(base.StoreError, 'Pending project transaction'):
                         store.commit_inheritance(receipt, 'SYNTHETIC-another', instruction)
+                marker = path.with_name('started.json')
+                start = marker.read_bytes()
+                marker.unlink()
+                self.assertEqual(store.execute('status')['status'], 'journal_conflict')
+                with self.assertRaisesRegex(base.StoreError, 'Pending publication'):
+                    peer.execute('begin', coverage_file='unused')
+                self.assertEqual(immutable.read_bytes(), effect)
                 path.write_bytes(original)
+                marker.write_bytes(start)
                 self.assertEqual(recover(ref, 'complete')['status'], 'committed')
                 self.assertFalse(store.pending())
 
