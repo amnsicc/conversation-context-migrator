@@ -1,0 +1,172 @@
+"""SYNTHETIC fault injection across the exact 0.3 write targets."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from unittest.mock import patch
+import unittest
+
+import test_store as base
+import test_inheritance_events as inherit
+
+
+class RecoveryTests(unittest.TestCase):
+    receipt = inherit.InheritanceEventTests.receipt
+    def core_source(self, t):
+        store = t.store
+        coverage = dict(unit_model='incremental_v1', start='SYNTHETIC:U1', end='SYNTHETIC:U10',
+                        previous_successful_anchor=None, previous_unit_id=None, previous_compaction=None,
+                        original_visibility='SYNTHETIC')
+        batch = store.execute('begin', coverage_file=t.jsonfile('cover.json', coverage))['batch_id']
+        meta = dict(chat=dict(title='SYNTHETIC', summary='SYNTHETIC', tags=[], keywords=[]),
+                    stage=dict(summary='SYNTHETIC', tags=[]), handover=dict(summary='SYNTHETIC', tags=[]),
+                    materials=[], material_ids=[], topic_handling=[], source_refs=['SYNTHETIC:U1'])
+        t.batch = batch
+        t.save('SYNTHETIC', metadata=t.jsonfile('meta.json', meta))
+        snap = store.execute('prepare-publication', batch=batch)['candidates']
+        for role in ('stage', 'handover'):
+            report = dict(thread_id=t.thread, batch_id=batch, content_hash=snap['content_hash'],
+                          message_ref='SYNTHETIC:' + role, reviewer_id='SYNTHETIC-agent-' + role,
+                          role=role, verdict='pass', summary='SYNTHETIC',
+                          covered_artifacts=[dict(artifact_id=a['artifact_id'], sha256=a['sha256'])
+                                             for a in snap['publication_plan']['artifacts'] if a['semantic_owner'] == role])
+            store.execute('record-review', batch=batch, review_file=t.jsonfile('review.json', report))
+        t.approve()
+        return batch
+
+    def new_fixture(self):
+        t = base.StoreTests('test_status_does_not_create_unused_archive')
+        t.setUp()
+        self.addCleanup(t.doCleanups)
+        return t
+
+    def trial(self, kind):
+        t = self.new_fixture()
+        self.t = t
+        store = t.store
+        if kind == 'distill':
+            ref = self.core_source(t)
+            journal_patterns = [store.batch_dir(ref) / '.发布快照/journal.json']
+            act = lambda: store.execute('publish', batch=ref)
+            recover = lambda tx, mode: store.execute('recover', batch=tx, mode=mode)
+            targets = [f'{t.thread}/蒸馏单元/蒸馏-001.md', f'{t.thread}/接手单元.md',
+                       f'{t.thread}/对话目录.md', '项目目录.md', '.状态/catalog.json',
+                       '.状态/project-baseline.json', f'{t.thread}/.状态/state.json']
+        else:
+            source = self.source
+            receipt, instruction = self.receipt(source)
+            act = lambda: store.commit_inheritance(receipt, 'SYNTHETIC-fault', instruction)
+            recover = store.recover_inheritance
+            journal_patterns = None
+            targets = [f'{t.thread}/.继承/events/SYNTHETIC-fault.json', f'{t.thread}/对话目录.md',
+                       '项目目录.md', '.状态/catalog.json', '.状态/project-baseline.json']
+
+        def journal():
+            paths = journal_patterns or list(store.home.glob('.继承/transactions/*/journal.json'))
+            self.assertEqual(len(paths), 1)
+            return json.loads(paths[0].read_text(encoding='utf-8'))
+
+        return store, act, recover, targets, journal
+
+    def shared_source(self):
+        t = self.new_fixture()
+        batch = self.core_source(t)
+        t.store.execute('publish', batch=batch)
+        self.source = t.store
+
+    def test_each_target_fault_before_and_after_complete_or_rollback(self):
+        self.shared_source()
+        for kind, count in [('distill', 7), ('inherit', 5)]:
+            for i in range(count):
+                for when in ('before', 'after'):
+                    for mode in ('complete', 'rollback'):
+                        with self.subTest(kind=kind, index=i, when=when, mode=mode):
+                            store, act, recover, targets, read_journal = self.trial(kind)
+                            wanted = store.root / targets[i]
+                            before = [store.file_hash(store.root / target) for target in targets]
+                            real_write = store.write
+
+                            def fail(path, data):
+                                if path == wanted and when == 'before':
+                                    raise OSError('SYNTHETIC target fault before write')
+                                real_write(path, data)
+                                if path == wanted and when == 'after':
+                                    raise OSError('SYNTHETIC target fault after write')
+
+                            with patch.object(store, 'write', side_effect=fail), self.assertRaisesRegex(OSError, 'SYNTHETIC'):
+                                act()
+                            journal = read_journal()
+                            self.assertEqual(journal['status'], 'pending')
+                            self.assertEqual([op['target'] for op in journal['operations']], targets)
+                            self.assertIn(kind + ' pending recovery', store.transaction_issues()[store.thread])
+                            receiver = base.Store(str(store.project), '00000000-0000-4000-8000-000000000003')
+                            with self.assertRaises(base.StoreError):
+                                receiver.execute('begin', coverage_file='unused')
+                            ref = journal['transaction_ref']
+                            recover(ref, mode)
+                            finished = read_journal()
+                            store.verify_fusion_terminal(finished)
+                            expected = [op['after'] for op in journal['operations']] if mode == 'complete' else before
+                            self.assertEqual([store.file_hash(store.root / target) for target in targets], expected)
+                            self.assertFalse(store.pending())
+
+    def test_process_exit_leaves_recoverable_journal(self):
+        self.shared_source()
+        script = """
+import json, os, sys
+from pathlib import Path
+from store import Store
+request = json.loads(sys.argv[1])
+class Crash(Store):
+    def write(self, path, data):
+        super().write(path, data)
+        if path == Path(request['target']):
+            os._exit(77)
+store = Crash(request['project'], request['thread'])
+if request['kind'] == 'distill':
+    store.execute('publish', batch=request['batch'])
+else:
+    store.commit_inheritance(request['receipt'], 'SYNTHETIC-fault', request['instruction'])
+"""
+        for kind in ('distill', 'inherit'):
+            for mode in ('complete', 'rollback'):
+                with self.subTest(kind=kind, mode=mode):
+                    store, _, recover, targets, read_journal = self.trial(kind)
+                    request = dict(kind=kind, project=str(store.project), thread=store.thread,
+                                   target=str(store.root / targets[1]))
+                    if kind == 'distill':
+                        request['batch'] = self.t.batch
+                    else:
+                        request['receipt'], request['instruction'] = self.receipt(self.source)
+                    result = subprocess.run([sys.executable, '-B', '-c', script, json.dumps(request)],
+                                            cwd=base.SCRIPT.parent, capture_output=True)
+                    self.assertEqual(result.returncode, 77, result.stderr)
+                    journal = read_journal()
+                    self.assertEqual(journal['status'], 'pending')
+                    recover(journal['transaction_ref'], mode)
+                    self.assertFalse(store.pending())
+
+    def test_modified_target_and_snapshot_preserve_pending(self):
+        self.shared_source()
+        for kind in ('distill', 'inherit'):
+            for damage in ('target', 'snapshot'):
+                with self.subTest(kind=kind, damage=damage):
+                    store, act, recover, targets, read_journal = self.trial(kind)
+                    real_write = store.write
+
+                    def fail(path, data):
+                        if path == store.root / targets[1]:
+                            raise OSError('SYNTHETIC journal left pending')
+                        real_write(path, data)
+
+                    with patch.object(store, 'write', side_effect=fail), self.assertRaises(OSError):
+                        act()
+                    journal = read_journal()
+                    path = store.root / journal['operations'][0][damage]
+                    path.write_bytes(b'SYNTHETIC outside edit')
+                    for mode in ('complete', 'rollback'):
+                        with self.assertRaisesRegex(base.StoreError, 'changed'):
+                            recover(journal['transaction_ref'], mode)
+                    self.assertEqual(read_journal(), journal)
+                    self.assertEqual(path.read_bytes(), b'SYNTHETIC outside edit')

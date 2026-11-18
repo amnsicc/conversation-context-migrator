@@ -156,3 +156,20 @@ hooks.py在整理途中压缩后保存`.状态/interruption.json`，保留batch/
 修订002：处理凭据只证明通知处理完成，不单凭内容hash认领后续缺身份事件为旧压缩。SessionStart追加带delivery_id的新通知并在锁内重新关联；未核定的Post凭据同样不作永久重复证明。关联不足就cycle_uncertain=true、skip_cycle=null，并以pause_notification区分新一次未知暂停与旧ack；真实compact_key仍标缺失，不用随机投递编号伪造压缩身份。可验证的旧事件不覆盖当前未知暂停或已记录的处理指示，新可靠事件和用户明确ack有正常处理路径。该修订不改变journal恢复、发布、批准或项目锁规则。
 
 用户明确指示后，主模型用UTF-8 JSON记录 `decision:resume_after_compaction, message_ref, user_text`，调用ack-interruption。它只记录用户已指示处理，既不认证真人身份，也不等于内容批准或自动补原文；原批次还在，取消或恢复仍是后续明确动作。如果提醒状态因压缩身份缺失而被暂停，明确指示后会清旧跳过/用量并解除该操作暂停；不猜回丢失的真实压缩ID。
+
+## 融合项目的发布和恢复（S1）
+
+覆盖报告明确携带 incremental_v1、previous_successful_anchor 和 previous_unit_id。
+单元编号按最近一次成功发布递增。旧项目仍使用 0.2，不自动启用融合协议。
+融合批次通过 save-candidate --metadata 保存目录与材料文案，详见 [目录协议](catalog.md)。
+prepare-publication 输出 artifacts.json 和全部正式候选字节。两主报告的
+covered_artifacts 对每个核验项记录 artifact_id 和 sha256。辅助报告仅用于容量受限的
+实际拆分，须绑定同批同 hash、原报告定位和范围。主报告必须直接覆盖各自正文。
+二次准备遇合法基线变化会清除旧报告和批准。覆盖相同内容的重新检查不占内容修订轮数。
+
+0.3 distill 有七个固定目标，journal 按批保存在 .候选/<batch>/.发布快照。
+0.3 inherit 有五个固定目标，journal 存在 .继承/transactions/<transaction>。
+事务有原字节备份、输出快照和完成凭据。读者遇到未完成事务应等待明确恢复。
+蒸馏用 store.py recover --batch <batch> --mode complete 或 rollback。
+继承在 S1 使用 Store.recover_inheritance(transaction_id, mode)。
+恢复只接受匹配快照和前后哈希的现场，发现外改或损坏会保留现有文件供核对。
