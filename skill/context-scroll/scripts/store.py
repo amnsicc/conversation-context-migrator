@@ -165,8 +165,9 @@ class Store:
             self.safe(path)
             guard = self._fusion_write_guard
             if guard is not None and guard[0] == path:
-                require(self.file_hash(path) == guard[1], 'Recovery target changed externally before replacement', 3)
-            os.replace(temp, path)
+                self.replace_fusion_target(path, temp, guard[1], guard[2])
+            else:
+                os.replace(temp, path)
         finally:
             if temp is not None and temp.exists():
                 temp.unlink()
@@ -1907,9 +1908,7 @@ class Store:
         if receipt.exists():
             self.check_fusion_receipt(journal, outcome)
         for op in journal['operations']:
-            target = self.root / op['target']
-            require(self.file_hash(target) in (op['before'], op['after']),
-                    'Recovery target changed externally; preserve transaction for reconciliation', 3)
+            self.fusion_target_observation(op)
             require(self.file_hash(self.root / op['snapshot']) == op['after'] and
                     (op['backup'] is None or self.file_hash(self.root / op['backup']) == op['before']),
                     'Recovery snapshot or backup changed', 3)
@@ -1917,23 +1916,21 @@ class Store:
         self.check_fusion_snapshot_effect(journal)
         self.check_fusion_project_dependencies(journal)
         self.ensure_fusion_start(journal)
-        require(all(self.file_hash(self.root / op['target']) in (op['before'], op['after']) for op in ops),
-                'Recovery target changed externally after preflight', 3)
+        for op in ops:
+            self.fusion_target_observation(op)
         field = 'after' if mode == 'complete' else 'before'
         for op in ops if mode == 'complete' else reversed(ops):
             target = self.safe(self.root / op['target'])
             expected = op[field]
-            current = self.file_hash(target)
-            require(current in (op['before'], op['after']),
-                    'Recovery target changed externally after preflight', 3)
+            current = self.fusion_target_observation(op)
             if current == expected:
                 continue
             if expected is None:
-                target.unlink()
+                self.displace_fusion_target(target, current, op)
             else:
                 source = self.safe(self.root / op['snapshot' if mode == 'complete' else 'backup'])
                 require(digest(data := source.read_bytes()) == expected, 'Recovery bytes changed', 3)
-                self._fusion_write_guard = (target, current)
+                self._fusion_write_guard = (target, current, op)
                 try:
                     self.write(target, data)
                 finally:
@@ -1949,6 +1946,57 @@ class Store:
         self.write(self.fusion_location(journal['kind'], journal['transaction_ref']) / 'journal.json', encode(terminal))
         return {'status': outcome, 'kind': journal['kind'], 'transaction_ref': journal['transaction_ref'],
                 'recovery': mode}
+
+    def fusion_displacement_dir(self, op):
+        snapshot = self.safe(self.root / op['snapshot'])
+        return self.safe(snapshot.parent.parent / 'displaced' / snapshot.name)
+
+    def fusion_target_observation(self, op):
+        target = self.safe(self.root / op['target'])
+        current = self.file_hash(target)
+        allowed = (op['before'], op['after'])
+        displaced = self.fusion_displacement_dir(op)
+        copies = list(displaced.glob('*.bin'))
+        require(all(self.file_hash(path) in allowed for path in copies),
+                'Recovery target changed externally; review preserved bytes in ' + str(displaced), 3)
+        require(current in allowed or current is None and copies,
+                'Recovery target changed externally; preserve transaction for reconciliation', 3)
+        return current
+
+    @staticmethod
+    def install_without_replacing(source, target):
+        if os.name == 'nt':
+            os.rename(source, target)
+        else:
+            os.link(source, target)
+
+    def displace_fusion_target(self, target, observed, op):
+        directory = self.fusion_displacement_dir(op)
+        self.mkdir(directory)
+        displaced = self.safe(directory / (uuid.uuid4().hex + '.bin'))
+        os.rename(target, displaced)
+        if self.file_hash(displaced) != observed:
+            # Keep the displaced bytes. Restore their original name only if another
+            # editor has not installed a new file there in the meantime.
+            copy = self.safe(directory / (uuid.uuid4().hex + '.restore'))
+            try:
+                self.write(copy, displaced.read_bytes())
+                self.install_without_replacing(copy, target)
+            except OSError:
+                pass
+            finally:
+                if copy.exists():
+                    copy.unlink()
+            raise StoreError('Recovery target changed externally; preserved at ' + str(displaced), 3)
+
+    def replace_fusion_target(self, target, temp, observed, op):
+        require(self.file_hash(target) == observed, 'Recovery target changed externally before replacement', 3)
+        if observed is not None:
+            self.displace_fusion_target(target, observed, op)
+        try:
+            self.install_without_replacing(temp, target)
+        except FileExistsError as exc:
+            raise StoreError('Recovery target changed externally before installation', 3) from exc
 
     def check_fusion_project_dependencies(self, journal):
         """Check formal files carried forward without an operation in this journal."""

@@ -411,6 +411,92 @@ else:
                 self.assertEqual(target.read_bytes(), b'SYNTHETIC intervening edit')
                 self.assertIsNone(store.load()['published_anchor'])
 
+    def test_rollback_preserves_an_edit_after_its_last_target_observation(self):
+        self.shared_source()
+        store, act, recover, targets, read_journal = self.trial('inherit')
+        event, directory = (store.root / rel for rel in targets[:2])
+        write = store.write
+        file_hash = store.file_hash
+
+        def interrupt(path, data):
+            if path == store.root / targets[2]:
+                raise OSError('SYNTHETIC interrupt after event and directory')
+            write(path, data)
+
+        with patch.object(store, 'write', side_effect=interrupt), self.assertRaises(OSError):
+            act()
+        journal = read_journal()
+        edited = False
+
+        def edit_after_observation(path):
+            nonlocal edited
+            observed = file_hash(path)
+            if path == event and observed and not directory.exists() and not edited:
+                edited = True
+                event.write_bytes(b'SYNTHETIC untracked edit at rollback boundary')
+            return observed
+
+        with patch.object(store, 'file_hash', side_effect=edit_after_observation):
+            with self.assertRaisesRegex(base.StoreError, 'changed externally'):
+                recover(journal['transaction_ref'], 'rollback')
+        self.assertTrue(edited)
+        self.assertEqual(event.read_bytes(), b'SYNTHETIC untracked edit at rollback boundary')
+        self.assertEqual(read_journal(), journal)
+
+    def test_replacement_preserves_edit_after_the_final_guard_observation(self):
+        t = self.new_fixture()
+        store = t.store
+        first = self.core_source(t)
+        publication = store.execute('publish', batch=first)['publication']
+        second = self.core_source(t, publication)
+        handover = store.home / '接手单元.md'
+        file_hash = store.file_hash
+        edited = False
+
+        def edit_after_guard_hash(path):
+            nonlocal edited
+            observed = file_hash(path)
+            if path == handover and store._fusion_write_guard and not edited:
+                edited = True
+                handover.write_bytes(b'SYNTHETIC untracked edit at replacement boundary')
+            return observed
+
+        with patch.object(store, 'file_hash', side_effect=edit_after_guard_hash):
+            with self.assertRaisesRegex(base.StoreError, 'changed externally'):
+                store.execute('publish', batch=second)
+        self.assertTrue(edited)
+        self.assertEqual(handover.read_bytes(), b'SYNTHETIC untracked edit at replacement boundary')
+        self.assertEqual(store.load()['published_anchor'], publication['anchor'])
+
+    def test_recovery_can_resume_after_displacing_a_preexisting_file(self):
+        for mode in ('complete', 'rollback'):
+            with self.subTest(mode=mode):
+                t = self.new_fixture()
+                store = t.store
+                first = self.core_source(t)
+                publication = store.execute('publish', batch=first)['publication']
+                second = self.core_source(t, publication)
+                target = store.home / '接手单元.md'
+                original = target.read_bytes()
+                install = store.install_without_replacing
+
+                def interrupt(source, destination):
+                    if destination == target:
+                        raise OSError('SYNTHETIC interrupted between move and installation')
+                    install(source, destination)
+
+                with patch.object(store, 'install_without_replacing', side_effect=interrupt):
+                    with self.assertRaisesRegex(OSError, 'SYNTHETIC interrupted'):
+                        store.execute('publish', batch=second)
+                self.assertFalse(target.exists())
+                result = store.execute('recover', batch=second, mode=mode)
+                self.assertEqual(result['status'], 'committed' if mode == 'complete' else 'rolled_back')
+                if mode == 'rollback':
+                    self.assertEqual(target.read_bytes(), original)
+                else:
+                    self.assertNotEqual(target.read_bytes(), original)
+                self.assertFalse(store.pending())
+
     def test_recover_checks_target_again_immediately_before_replacement(self):
         store, act, recover, targets, read_journal = self.trial('distill')
         target = store.root / targets[1]

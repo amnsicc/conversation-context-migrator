@@ -171,6 +171,9 @@ covered_artifacts 对每个核验项记录 artifact_id 和 sha256。辅助报告
 
 0.3 distill 有七个固定目标，journal 按批保存在 .候选/<batch>/.发布快照。
 0.3 inherit 有五个固定目标，journal 存在 .继承/transactions/<transaction>。
+0.3 在移除或替换现有正式文件时，先将文件移入同一归档文件系统的事务目录，再校验移出的字节。
+安装新文件时拒绝覆盖在间隙中新出现的路径。移出后中断可用已核验的快照继续恢复。
+有外改时事务保留冲突字节和 pending，不出具完成凭据。恢复过程中读者仍需检查 pending。
 事务有原字节备份、输出快照和完成凭据。读者遇到未完成事务应等待明确恢复。
 蒸馏用 store.py recover --batch <batch> --mode complete 或 rollback。
 继承在 S1 使用 Store.recover_inheritance(transaction_id, mode)。
