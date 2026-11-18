@@ -855,9 +855,15 @@ class Store:
                 'chat_directory': f'{self.thread}/对话目录.md', 'project_directory': '项目目录.md',
                 'catalog': '.状态/catalog.json'}
 
-    def artifact_layout(self, s):
+    def prepared_directory(self, s, generation):
+        require(isinstance(generation, str) and re.fullmatch(r'[0-9a-f]{32}', generation),
+                'Invalid prepared generation', 3)
+        return self.batch_dir(s['batch_id']) / '.待发布' / generation
+
+    def artifact_layout(self, s, generation):
         base = f'.候选/{s["batch_id"]}'
-        specs = [(role, target, f'{base}/.待发布/{role}', 'stage' if role == 'stage' else 'handover')
+        prepared = self.prepared_directory(s, generation).relative_to(self.home).as_posix()
+        specs = [(role, target, f'{prepared}/{role}', 'stage' if role == 'stage' else 'handover')
                  for role, target in self.distill_targets(s['distill_assignment']).items()]
         specs.extend((key, None, f'{base}/{filename}', 'stage') for key, filename in
                      [('metadata', 'metadata.json'), ('materials', 'materials.json'), ('coverage', 'coverage.json')])
@@ -868,14 +874,17 @@ class Store:
     def verify_artifacts(self, s, objects):
         plan = s['publication_plan']
         require(plan['source_objects'] == objects, 'Publication source changed; prepare again', 3)
-        layout = self.artifact_layout(s)
+        generation = plan.get('generation')
+        layout = self.artifact_layout(s, generation)
         artifacts = plan['artifacts']
         require(len(artifacts) == len(layout), 'Publication artifact count changed', 3)
         for item, (artifact_id, target, local, owner) in zip(artifacts, layout):
             require((item['artifact_id'], item['target'], item['path'], item['semantic_owner']) ==
                     (artifact_id, target, local, owner) and self.file_hash(self.home / local) == item['sha256'],
                     'Prepared publication artifact changed: ' + artifact_id, 3)
-        manifest = self.batch_dir(s['batch_id']) / 'artifacts.json'
+        manifest = self.prepared_directory(s, generation) / 'artifacts.json'
+        require(plan.get('manifest_path') == manifest.relative_to(self.home).as_posix(),
+                'Invalid artifact manifest path', 3)
         require(self.file_hash(manifest) == digest(encode(artifacts)), 'Artifact manifest changed', 3)
 
     def prepare_distillation(self, s):
@@ -938,17 +947,21 @@ class Store:
             raise StoreError(str(exc), 2) from exc
         outputs.update(chat_directory=directories[targets['chat_directory']],
                        project_directory=directories[targets['project_directory']], catalog=encode(value))
+        # Keep the old plan intact until the new generation and its manifest are durable.
+        generation = uuid.uuid4().hex
         artifacts = []
-        for artifact_id, target, local, owner in self.artifact_layout(s):
+        for artifact_id, target, local, owner in self.artifact_layout(s, generation):
             path = self.home / local
             if target is not None:
                 self.write(path, outputs[artifact_id])
             artifacts.append({'artifact_id': artifact_id, 'target': target, 'path': local,
                               'sha256': self.file_hash(path), 'semantic_owner': owner})
-        self.write(base / 'artifacts.json', encode(artifacts))
+        manifest = self.prepared_directory(s, generation) / 'artifacts.json'
+        self.write(manifest, encode(artifacts))
         source_objects = s['candidates']['objects']
         self.invalidate(s)
-        s['publication_plan'] = {'baseline': baseline, 'source_objects': source_objects, 'artifacts': artifacts}
+        s['publication_plan'] = {'baseline': baseline, 'source_objects': source_objects, 'artifacts': artifacts,
+                                 'generation': generation, 'manifest_path': manifest.relative_to(self.home).as_posix()}
         s['candidates'] = self.snapshot(s)
         s['status'] = 'reviewing'
         self.save_state(s)

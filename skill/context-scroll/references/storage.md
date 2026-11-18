@@ -162,7 +162,9 @@ hooks.py在整理途中压缩后保存`.状态/interruption.json`，保留batch/
 覆盖报告明确携带 incremental_v1、previous_successful_anchor 和 previous_unit_id。
 单元编号按最近一次成功发布递增。旧项目仍使用 0.2，不自动启用融合协议。
 融合批次通过 save-candidate --metadata 保存目录与材料文案，详见 [目录协议](catalog.md)。
-prepare-publication 输出 artifacts.json 和全部正式候选字节。两主报告的
+prepare-publication 将 artifacts.json 和全部正式候选字节写入本批的独立准备目录。
+检查入口为 publication_plan.manifest_path 和各 artifact.path，相对聊天归档目录解析。
+完整写入后才切换批次引用。写入中断可重试，旧准备文件保持原字节。两主报告的
 covered_artifacts 对每个核验项记录 artifact_id 和 sha256。辅助报告仅用于容量受限的
 实际拆分，须绑定同批同 hash、原报告定位和范围。主报告必须直接覆盖各自正文。
 二次准备遇合法基线变化会清除旧报告和批准。覆盖相同内容的重新检查不占内容修订轮数。

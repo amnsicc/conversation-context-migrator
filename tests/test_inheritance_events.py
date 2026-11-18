@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
+from unittest.mock import patch
 
 from test_catalog_publication import FusionCase
 import test_store as base
@@ -90,6 +91,43 @@ class InheritanceEventTests(FusionCase):
         self.cli('publish', '--batch', self.batch)
         catalog = json.loads((store.root / '.状态/catalog.json').read_text(encoding='utf-8'))
         self.assertEqual(catalog['edges'][0]['event_refs'], ['SYNTHETIC-event-1'])
+
+    def test_stale_reprepare_survives_failed_output_or_state_write(self):
+        source = self.fixture_source()
+        self.begin()
+        self.approved()
+        self.approved('SYNTHETIC revision 1')
+        old = self.approved('SYNTHETIC revision 2')
+        store = self.t.store
+        receipt, instruction = self.receipt(source)
+        store.commit_inheritance(receipt, 'SYNTHETIC-event-1', instruction)
+        state = store.state_path.read_bytes()
+        old_files = {store.home / artifact['path']: artifact['sha256']
+                     for artifact in old['publication_plan']['artifacts']}
+        write = store.write
+
+        for target in ('stage', 'handover', 'chat_directory', 'project_directory', 'catalog',
+                       'artifacts.json', 'state.json'):
+            with self.subTest(target=target):
+                def interrupt(path, data):
+                    if path.name == target:
+                        raise OSError('SYNTHETIC reprepare I/O failure')
+                    write(path, data)
+
+                with patch.object(store, 'write', side_effect=interrupt):
+                    with self.assertRaisesRegex(OSError, 'SYNTHETIC reprepare I/O failure'):
+                        store.execute('prepare-publication', batch=self.batch)
+                self.assertEqual(store.state_path.read_bytes(), state)
+                self.assertEqual({p: store.file_hash(p) for p in old_files}, old_files)
+
+        candidate = self.prepare()
+        self.assertNotEqual(candidate['content_hash'], old['content_hash'])
+        self.assertEqual(store.load()['revision_rounds'], 2)
+        self.review('stage', old, code=3)
+        self.review('stage', candidate)
+        self.review('handover', candidate)
+        self.approve(candidate)
+        self.cli('publish', '--batch', self.batch)
 
     def test_concurrent_events_aggregate_and_preserve_source(self):
         source = self.fixture_source()
