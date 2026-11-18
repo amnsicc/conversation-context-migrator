@@ -266,6 +266,59 @@ else:
                 self.assertEqual(result['status'], 'committed' if mode == 'complete' else 'rolled_back')
                 self.assertFalse(store.pending())
 
+    def test_start_marker_write_failure_can_resume_before_first_target(self):
+        store, act, recover, targets, read_journal = self.trial('distill')
+        write = store.write
+
+        def interrupt(path, data):
+            if path.name == 'started.json':
+                raise OSError('SYNTHETIC interruption before start marker')
+            write(path, data)
+
+        with patch.object(store, 'write', side_effect=interrupt), self.assertRaises(OSError):
+            act()
+        journal = read_journal()
+        self.assertFalse((store.root / targets[0]).exists())
+        self.assertIn('distill pending recovery', store.transaction_issues()[store.thread])
+        self.assertEqual(recover(journal['transaction_ref'], 'complete')['status'], 'committed')
+        self.assertFalse(store.pending())
+
+    def test_missing_started_journal_blocks_new_project_writes(self):
+        self.shared_source()
+        for kind in ('distill', 'inherit'):
+            with self.subTest(kind=kind):
+                store, act, recover, targets, read_journal = self.trial(kind)
+                write = store.write
+
+                def interrupt(path, data):
+                    if path == store.root / targets[1]:
+                        raise OSError('SYNTHETIC interruption after first target')
+                    write(path, data)
+
+                with patch.object(store, 'write', side_effect=interrupt), self.assertRaises(OSError):
+                    act()
+                journal = read_journal()
+                ref = journal['transaction_ref']
+                path = store.fusion_location(kind, ref) / 'journal.json'
+                original = path.read_bytes()
+                path.unlink()
+                immutable = store.root / targets[0]
+                effect = immutable.read_bytes()
+                self.assertEqual(store.execute('status')['status'], 'journal_conflict')
+                peer = base.Store(str(store.project), '00000000-0000-4000-8000-000000000003')
+                with self.assertRaisesRegex(base.StoreError, 'Pending publication'):
+                    peer.execute('begin', coverage_file='unused')
+                with self.assertRaisesRegex(base.StoreError, 'Missing'):
+                    recover(ref, 'complete')
+                self.assertEqual(immutable.read_bytes(), effect)
+                if kind == 'inherit':
+                    receipt, instruction = self.receipt(self.source, 'another')
+                    with self.assertRaisesRegex(base.StoreError, 'Pending project transaction'):
+                        store.commit_inheritance(receipt, 'SYNTHETIC-another', instruction)
+                path.write_bytes(original)
+                self.assertEqual(recover(ref, 'complete')['status'], 'committed')
+                self.assertFalse(store.pending())
+
     def test_recovery_refuses_drift_in_another_chats_formal_files(self):
         self.shared_source()
         for kind in ('distill', 'inherit'):

@@ -235,12 +235,15 @@ class Store:
         return found
 
     def scan_fusion_transactions(self, folder, found):
-        for kind, parent, pattern in (
-            ('distill', '.候选', '*/.发布快照/journal.json'),
-            ('inherit', '.继承/transactions', '*/journal.json'),
+        for kind, parent, layout in (
+            ('distill', '.候选', '*/.发布快照'),
+            ('inherit', '.继承/transactions', '*'),
         ):
             directory = self.safe(folder / parent)
-            for path in sorted(directory.glob(pattern)):
+            members = {path.parent for member in ('journal.json', 'started.json')
+                       for path in directory.glob(f'{layout}/{member}')}
+            for location in sorted(members):
+                path = location / 'journal.json'
                 peer = Store(str(self.project), folder.name)
                 ref = path.parent.parent.name if kind == 'distill' else path.parent.name
                 journal = peer.read_fusion_journal(kind, ref)
@@ -1679,7 +1682,26 @@ class Store:
         self.validate_fusion_journal(journal)
         require(journal['kind'] == kind and journal['transaction_ref'] == ref,
                 'Transaction location does not match identity', 3)
+        marker = self.safe(path.with_name('started.json'))
+        if marker.exists():
+            require(read_json(marker) == self.fusion_start_identity(journal),
+                    'Transaction start marker does not match identity', 3)
+        else:
+            require(journal['status'] == 'pending', 'Missing terminal transaction start marker', 3)
         return journal
+
+    def fusion_start_identity(self, journal):
+        return {key: journal[key] for key in ('schema_version', 'thread_id', 'project_root', 'kind', 'transaction_ref')}
+
+    def ensure_fusion_start(self, journal):
+        marker = self.safe(self.fusion_location(journal['kind'], journal['transaction_ref']) / 'started.json')
+        identity = self.fusion_start_identity(journal)
+        if marker.exists():
+            require(read_json(marker) == identity, 'Transaction start marker does not match identity', 3)
+            return
+        require(all(self.file_hash(self.root / op['target']) == op['before'] for op in journal['operations']),
+                'Missing transaction start marker after a target changed', 3)
+        self.write(marker, encode(identity))
 
     def fusion_targets(self, journal):
         chat, project, cat = f'{self.thread}/对话目录.md', '项目目录.md', '.状态/catalog.json'
@@ -1847,6 +1869,7 @@ class Store:
         ops = journal['operations']
         self.check_fusion_snapshot_effect(journal)
         self.check_fusion_project_dependencies(journal)
+        self.ensure_fusion_start(journal)
         require(all(self.file_hash(self.root / op['target']) in (op['before'], op['after']) for op in ops),
                 'Recovery target changed externally after preflight', 3)
         field = 'after' if mode == 'complete' else 'before'
@@ -2045,7 +2068,8 @@ class Store:
 
     def recover(self, batch, mode):
         self.batch_dir(batch)
-        if self.safe(self.fusion_location('distill', batch) / 'journal.json').exists():
+        location = self.fusion_location('distill', batch)
+        if any(self.safe(location / name).exists() for name in ('journal.json', 'started.json')):
             result = self.fusion_recover('distill', batch, mode)
             return dict(result, batch_id=batch)
         require(self.journal_path.exists(), 'No publication journal', 3)
