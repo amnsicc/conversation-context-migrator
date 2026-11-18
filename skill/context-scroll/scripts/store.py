@@ -128,16 +128,23 @@ class Store:
     def safe(self, path):
         path = Path(path)
         require(path.is_relative_to(self.root), 'Destination outside archive')
-        current = self.project
-        for part in path.relative_to(self.project).parts:
-            require(part not in ('..', '.'), 'Unsafe destination component')
-            current = current / part
-            if current.exists() or current.is_symlink():
+        parts = path.relative_to(self.project).parts
+        require(all(part not in ('..', '.') for part in parts), 'Unsafe destination component')
+        existing = self.project
+        for part in parts:
+            current = existing / part
+            try:
                 st = current.lstat()
-                require(not current.is_symlink() and not (
-                    getattr(st, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)),
-                    'Archive destinations must not be links/reparse points')
-        require(path.resolve().is_relative_to(self.project), 'Resolved destination outside project')
+            except FileNotFoundError:
+                break
+            require(not stat.S_ISLNK(st.st_mode) and not (
+                getattr(st, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)),
+                'Archive destinations must not be links/reparse points')
+            existing = current
+        # Windows non-strict resolution can observe a path crossing from absent
+        # to present mid-call. Resolve the verified prefix and recheck created
+        # paths at the existing mkdir/write boundaries.
+        require(existing.resolve(strict=True).is_relative_to(self.project), 'Resolved destination outside project')
         return path
 
     def mkdir(self, path):
