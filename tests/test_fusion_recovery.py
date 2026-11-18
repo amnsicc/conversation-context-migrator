@@ -120,8 +120,10 @@ from store import Store
 request = json.loads(sys.argv[1])
 class Crash(Store):
     def write(self, path, data):
+        if path == Path(request['target']) and request['when'] == 'before':
+            os._exit(77)
         super().write(path, data)
-        if path == Path(request['target']):
+        if path == Path(request['target']) and request['when'] == 'after':
             os._exit(77)
 store = Crash(request['project'], request['thread'])
 if request['kind'] == 'distill':
@@ -129,23 +131,27 @@ if request['kind'] == 'distill':
 else:
     store.commit_inheritance(request['receipt'], 'SYNTHETIC-fault', request['instruction'])
 """
-        for kind in ('distill', 'inherit'):
-            for mode in ('complete', 'rollback'):
-                with self.subTest(kind=kind, mode=mode):
-                    store, _, recover, targets, read_journal = self.trial(kind)
-                    request = dict(kind=kind, project=str(store.project), thread=store.thread,
-                                   target=str(store.root / targets[1]))
-                    if kind == 'distill':
-                        request['batch'] = self.t.batch
-                    else:
-                        request['receipt'], request['instruction'] = self.receipt(self.source)
-                    result = subprocess.run([sys.executable, '-B', '-c', script, json.dumps(request)],
-                                            cwd=base.SCRIPT.parent, capture_output=True)
-                    self.assertEqual(result.returncode, 77, result.stderr)
-                    journal = read_journal()
-                    self.assertEqual(journal['status'], 'pending')
-                    recover(journal['transaction_ref'], mode)
-                    self.assertFalse(store.pending())
+        for kind, count in [('distill', 7), ('inherit', 5)]:
+            for index in range(count):
+                for when, mode in [('before', 'rollback'), ('after', 'complete')]:
+                    with self.subTest(kind=kind, index=index, when=when, mode=mode):
+                        store, _, recover, targets, read_journal = self.trial(kind)
+                        request = dict(kind=kind, project=str(store.project), thread=store.thread,
+                                       target=str(store.root / targets[index]), when=when)
+                        if kind == 'distill':
+                            request['batch'] = self.t.batch
+                        else:
+                            request['receipt'], request['instruction'] = self.receipt(self.source)
+                        before = [store.file_hash(store.root / target) for target in targets]
+                        result = subprocess.run([sys.executable, '-B', '-c', script, json.dumps(request)],
+                                                cwd=base.SCRIPT.parent, capture_output=True)
+                        self.assertEqual(result.returncode, 77, result.stderr)
+                        journal = read_journal()
+                        self.assertEqual(journal['status'], 'pending')
+                        recover(journal['transaction_ref'], mode)
+                        expected = [op['after'] for op in journal['operations']] if mode == 'complete' else before
+                        self.assertEqual([store.file_hash(store.root / target) for target in targets], expected)
+                        self.assertFalse(store.pending())
 
     def test_modified_target_and_snapshot_preserve_pending(self):
         self.shared_source()

@@ -108,6 +108,9 @@ class InheritanceEventTests(FusionCase):
         self.assertEqual(set(data['edges'][0]['event_refs']), {'SYNTHETIC-1', 'SYNTHETIC-2'})
         with self.assertRaisesRegex(base.StoreError, 'conflicts'):
             store.commit_inheritance(second, 'SYNTHETIC-1', second_instruction)
+        ambiguous = dict(first, actual_range=dict(first['actual_range'], start=True))
+        with self.assertRaisesRegex(base.StoreError, 'conflicts'):
+            store.commit_inheritance(ambiguous, 'SYNTHETIC-1', first_instruction)
         reference = first.pop('delivery_ref')
         with self.assertRaises(base.StoreError):
             store.commit_inheritance(first, 'SYNTHETIC-scan', first_instruction)

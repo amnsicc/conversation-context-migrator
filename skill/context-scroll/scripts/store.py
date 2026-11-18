@@ -499,8 +499,8 @@ class Store:
                 'Incremental predecessor does not match the last successful publication', 3)
         require(all(isinstance(coverage.get(k), str) and coverage[k].strip() for k in ('start', 'end')),
                 'Incremental coverage requires exact start and end locators')
-        require(coverage['end'] != anchor and coverage['start'] != anchor,
-                'Incremental coverage must start after the successful cutoff', 3)
+        require(coverage['start'] != anchor and all(p['anchor'] != coverage['end'] for p in publications),
+                'Incremental coverage must start after the successful cutoff and use a new cutoff', 3)
         compaction = coverage.get('previous_compaction')
         require('previous_compaction' in coverage and
                 (compaction is None or isinstance(compaction, str) and compaction.strip()),
@@ -756,9 +756,26 @@ class Store:
                     journal['operations'][-(2 if journal['kind'] == 'distill' else 1)]['after'] == baseline_hash,
                     'Project baseline has no matching transaction', 3)
             owner.verify_fusion_terminal(journal)
+            for edge in value['edges']:
+                receiver_project, _, receiver_thread = edge['receiver_chat_key'].partition(':')
+                if receiver_project != value['project_id']:
+                    continue
+                peer = Store(str(self.project), receiver_thread)
+                for event_id in edge['event_refs']:
+                    peer.verify_indexed_event(event_id, edge)
         except (ValueError, TypeError, KeyError) as exc:
             raise StoreError('Invalid project baseline: ' + str(exc), 3) from exc
         return value, {'sha256': baseline_hash, 'revision': value['revision']}
+
+    def verify_indexed_event(self, event_id, edge):
+        path = self.safe(self.home / '.继承/events' / f'{event_id}.json')
+        require(path.is_file(), 'Indexed inheritance event is missing', 3)
+        event = read_json(path)
+        journal = self.read_fusion_journal('inherit', event['transaction_ref'])
+        require(journal['status'] == 'committed' and journal['event_id'] == event_id and
+                all(journal[k] == edge[k] for k in ('source_chat_key', 'receiver_chat_key')),
+                'Indexed inheritance event contradicts its transaction', 3)
+        self.verify_fusion_terminal(journal)
 
     def new_catalog(self, project_id=None):
         return {'schema_version': catalog.SCHEMA, 'revision': 0,
@@ -1402,7 +1419,7 @@ class Store:
         delivery = json.loads(evidence_data.decode('utf-8-sig'))
         catalog.obj(delivery, 'delivery evidence')
         require(delivery.get('schema_version') == 'delivery-1' and
-                delivery.get('receipt') == {k: v for k, v in receipt.items() if k != 'delivery_ref'} and
+                encode(delivery.get('receipt')) == encode({k: v for k, v in receipt.items() if k != 'delivery_ref'}) and
                 delivery.get('receiver_thread') == self.thread and
                 catalog.path_key(delivery.get('receiver_project')) == catalog.path_key(str(self.project)) and
                 delivery.get('instruction_ref') == instruction['message_ref'],
@@ -1485,8 +1502,8 @@ class Store:
             event_path = self.safe(self.home / '.继承/events' / f'{event_id}.json')
             if event_path.exists():
                 event = read_json(event_path)
-                require(all(event.get(k) == v for k, v in receipt.items()) and
-                        set(event) - reserved == set(receipt) and event['instruction'] == instruction,
+                require(encode({k: v for k, v in event.items() if k not in reserved}) == encode(receipt) and
+                        encode(event['instruction']) == encode(instruction),
                         'Event ID conflicts with an earlier delivery', 3)
                 journal = self.read_fusion_journal('inherit', event['transaction_ref'])
                 require(journal['status'] == 'committed' and journal['event_id'] == event_id,

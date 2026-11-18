@@ -28,3 +28,7 @@ class IncrementalTests(unittest.TestCase):
         self.assertEqual(second['target'], '蒸馏单元/蒸馏-002.md')
         with self.assertRaises(base.StoreError):
             self.store.assign_distillation(state, coverage)
+        with self.assertRaises(base.StoreError):
+            self.store.assign_distillation(state, dict(
+                coverage, start='SYNTHETIC:U10', end='SYNTHETIC:U11',
+                previous_successful_anchor='SYNTHETIC:U10', previous_unit_id='SYNTHETIC-first'))
