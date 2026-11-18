@@ -73,6 +73,28 @@ class FusionCase(unittest.TestCase):
 
 
 class CatalogPublicationTests(FusionCase):
+    def test_bootstrap_requires_structured_scope_confirmation(self):
+        coverage = dict(unit_model='incremental_v1', start='SYNTHETIC:U1', end='SYNTHETIC:U10',
+                        previous_successful_anchor=None, previous_unit_id=None, previous_compaction=None,
+                        original_visibility='SYNTHETIC partial', mode='bootstrap',
+                        history_sources=[dict(kind='inherited_summary', locator='SYNTHETIC:source',
+                                              scope='SYNTHETIC first section')],
+                        known_gaps=['SYNTHETIC original missing'],
+                        scope_confirmation=dict(message_ref='SYNTHETIC:user', user_text='SYNTHETIC approve range'))
+        for override in (dict(scope_confirmation=[]),
+                         dict(scope_confirmation=dict(message_ref=True, user_text=True)),
+                         dict(history_sources='SYNTHETIC bad'), dict(history_sources=[{}]),
+                         dict(known_gaps=True), dict(known_gaps=[False])):
+            with self.subTest(override=override):
+                request = self.t.jsonfile('coverage.json', dict(coverage, **override))
+                result = self.cli('begin', '--coverage-file', request, code=2)
+                self.assertFalse(result['ok'])
+                self.assertIsNone(self.t.store.load())
+        request = self.t.jsonfile('coverage.json', coverage)
+        result = self.cli('begin', '--coverage-file', request)
+        self.assertEqual(result['distill_assignment']['number'], 1)
+        self.assertIsNone(self.t.store.load()['published_anchor'])
+
     def test_two_distillations_without_compaction_create_two_fixed_units(self):
         self.begin()
         candidate = self.approved()

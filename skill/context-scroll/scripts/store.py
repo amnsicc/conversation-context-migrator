@@ -516,8 +516,29 @@ class Store:
         return {'number': number, 'stage_key': key, 'replaces_batch': replacement,
                 'observed_compaction': observed}
 
+    @staticmethod
+    def validate_bootstrap_coverage(coverage):
+        confirmation = coverage.get('scope_confirmation')
+        require(isinstance(confirmation, dict) and all(
+            isinstance(confirmation.get(key), str) and confirmation[key].strip()
+            for key in ('message_ref', 'user_text')),
+            'Bootstrap requires an actual user message reference and scope text')
+        sources = coverage.get('history_sources')
+        gaps = coverage.get('known_gaps')
+        require(isinstance(sources, list) and sources and isinstance(gaps, list) and gaps,
+                'Bootstrap requires nonempty history source and gap lists')
+        require(all(isinstance(gap, str) and gap.strip() for gap in gaps), 'Invalid bootstrap gap')
+        for source in sources:
+            if isinstance(source, str) and source.strip():
+                continue
+            require(isinstance(source, dict) and all(
+                isinstance(source.get(key), str) and source[key].strip()
+                for key in ('kind', 'locator', 'scope')), 'Invalid bootstrap history source')
+
     def assign_distillation(self, s, coverage):
         require(coverage.get('unit_model') == 'incremental_v1', 'Unknown unit model')
+        if coverage.get('mode') == 'bootstrap':
+            self.validate_bootstrap_coverage(coverage)
         require('stage_key' not in coverage and 'replace_batch' not in coverage,
                 'Incremental coverage does not use stage replacement')
         require(all(key in coverage for key in ('previous_successful_anchor', 'previous_unit_id')),
@@ -1211,13 +1232,14 @@ class Store:
                             'Resolve unknown compaction before starting a protected batch', 3)
                 mode = coverage.get('mode', 'continuous')
                 require(mode in ('continuous', 'first_visible', 'bootstrap'), 'Unknown coverage mode')
-                if mode == 'bootstrap':
-                    require(coverage.get('history_sources') and coverage.get('known_gaps') and
-                            coverage.get('scope_confirmation', {}).get('message_ref') and
-                            coverage['scope_confirmation'].get('user_text'),
-                            'Bootstrap coverage needs history sources, gaps and actual user scope confirmation', 2)
                 model = coverage.get('unit_model')
                 require(model in (None, 'incremental_v1'), 'Unknown unit model')
+                if mode == 'bootstrap' and model is None:
+                    confirmation = coverage.get('scope_confirmation')
+                    require(coverage.get('history_sources') and coverage.get('known_gaps') and
+                            isinstance(confirmation, dict) and confirmation.get('message_ref') and
+                            confirmation.get('user_text'),
+                            'Bootstrap coverage needs history sources, gaps and actual user scope confirmation', 2)
                 assignment = None
                 distill = None
                 if model == 'incremental_v1':
