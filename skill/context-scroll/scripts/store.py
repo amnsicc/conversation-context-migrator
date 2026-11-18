@@ -1758,6 +1758,24 @@ class Store:
                 if publication == publications[-1]:
                     require(state['published_anchor'] == publication['anchor'] and
                             state['distill_number'] == journal['number'], 'Committed anchor changed', 3)
+            else:
+                self.verify_rolled_back_distillation(journal, operation, state, publications)
+
+    def verify_rolled_back_distillation(self, journal, operation, state, publications):
+        current_hash = self.file_hash(self.root / operation['target'])
+        if current_hash is None:
+            return
+        owner = next((p['batch_id'] for p in publications if p.get('number') == journal['number']), None)
+        ref = owner or (state and state['batch_id'])
+        message = 'Rolled-back distillation target reappeared without an owning publication'
+        require(ref and ref != journal['transaction_ref'] and
+                self.safe(self.fusion_location('distill', ref) / 'journal.json').is_file(), message, 3)
+        later = self.read_fusion_journal('distill', ref)
+        binding = later['operations'][0]
+        require(binding['target'] == operation['target'] and binding['after'] == current_hash and
+                (later['status'] == 'pending' or owner and later['status'] == 'committed'), message, 3)
+        if later['status'] == 'committed':
+            self.verify_fusion_terminal(later)
 
     def verify_rolled_back_event(self, journal, operation):
         target = self.safe(self.root / operation['target'])

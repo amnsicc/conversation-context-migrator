@@ -266,6 +266,40 @@ else:
                 self.assertEqual(result['status'], 'committed' if mode == 'complete' else 'rolled_back')
                 self.assertFalse(store.pending())
 
+    def test_rolled_back_distillation_only_allows_a_later_owned_unit(self):
+        store, act, recover, targets, read_journal = self.trial('distill')
+        fixed = store.root / targets[0]
+        write = store.write
+
+        def interrupt(path, data):
+            write(path, data)
+            if path == fixed:
+                raise OSError('SYNTHETIC interrupt after fixed unit')
+
+        with patch.object(store, 'write', side_effect=interrupt), self.assertRaises(OSError):
+            act()
+        ref = read_journal()['transaction_ref']
+        leftover = fixed.read_bytes()
+        recover(ref, 'rollback')
+        self.assertFalse(fixed.exists())
+        fixed.write_bytes(leftover)
+        with self.assertRaisesRegex(base.StoreError, 'Rolled-back distillation target'):
+            recover(ref, 'rollback')
+        self.assertEqual(store.execute('status')['status'], 'journal_conflict')
+        self.assertEqual(fixed.read_bytes(), leftover)
+
+        fixed.unlink()
+        self.assertTrue(recover(ref, 'rollback')['already_recovered'])
+        store.execute('cancel', batch=ref, reason='SYNTHETIC abandon original')
+        next_ref = self.core_source(self.t)
+        with patch.object(store, 'write', side_effect=interrupt), self.assertRaises(OSError):
+            store.execute('publish', batch=next_ref)
+        self.assertIn('distill pending recovery', store.transaction_issues()[store.thread])
+        self.assertEqual(recover(next_ref, 'complete')['status'], 'committed')
+        self.assertTrue(recover(ref, 'rollback')['already_recovered'])
+        self.assertEqual(store.load()['distill_number'], 1)
+        self.assertFalse(store.pending())
+
     def test_terminal_inheritance_recovery_refuses_mutable_external_edit(self):
         self.shared_source()
         store, act, recover, targets, read_journal = self.trial('inherit')
