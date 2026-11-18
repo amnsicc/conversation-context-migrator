@@ -266,6 +266,80 @@ else:
                 self.assertEqual(result['status'], 'committed' if mode == 'complete' else 'rolled_back')
                 self.assertFalse(store.pending())
 
+    def test_publish_rejects_edit_between_formal_check_and_backup(self):
+        t = self.new_fixture()
+        store = t.store
+        first = self.core_source(t)
+        publication = store.execute('publish', batch=first)['publication']
+        second = self.core_source(t, publication)
+        target = store.home / '接手单元.md'
+        start = store.start_fusion_transaction
+
+        def edit_then_start(*args, **kwargs):
+            target.write_bytes(b'SYNTHETIC intervening edit')
+            return start(*args, **kwargs)
+
+        with patch.object(store, 'start_fusion_transaction', side_effect=edit_then_start):
+            with self.assertRaisesRegex(base.StoreError, 'changed'):
+                store.execute('publish', batch=second)
+        self.assertEqual(target.read_bytes(), b'SYNTHETIC intervening edit')
+        self.assertEqual(store.load()['published_anchor'], publication['anchor'])
+        self.assertFalse((store.batch_dir(second) / '.发布快照/journal.json').exists())
+
+    def test_recover_rejects_edit_after_transaction_preflight(self):
+        for mode in ('complete', 'rollback'):
+            with self.subTest(mode=mode):
+                store, act, recover, targets, read_journal = self.trial('distill')
+                target = store.root / targets[1]
+                write = store.write
+
+                def interrupt(path, data):
+                    if path == target:
+                        raise OSError('SYNTHETIC interrupted before handover write')
+                    write(path, data)
+
+                with patch.object(store, 'write', side_effect=interrupt), self.assertRaises(OSError):
+                    act()
+                journal = read_journal()
+                check = store.check_fusion_snapshot_effect
+
+                def check_then_edit(value):
+                    check(value)
+                    target.write_bytes(b'SYNTHETIC intervening edit')
+
+                with patch.object(store, 'check_fusion_snapshot_effect', side_effect=check_then_edit):
+                    with self.assertRaisesRegex(base.StoreError, 'changed externally'):
+                        recover(journal['transaction_ref'], mode)
+                self.assertEqual(read_journal(), journal)
+                self.assertEqual(target.read_bytes(), b'SYNTHETIC intervening edit')
+                self.assertIsNone(store.load()['published_anchor'])
+
+    def test_recover_checks_target_again_immediately_before_replacement(self):
+        store, act, recover, targets, read_journal = self.trial('distill')
+        target = store.root / targets[1]
+        write = store.write
+
+        def interrupt(path, data):
+            if path == target:
+                raise OSError('SYNTHETIC interrupted before handover write')
+            write(path, data)
+
+        with patch.object(store, 'write', side_effect=interrupt), self.assertRaises(OSError):
+            act()
+        journal = read_journal()
+
+        def edit_then_write(path, data):
+            if path == target:
+                target.write_bytes(b'SYNTHETIC late edit')
+            write(path, data)
+
+        with patch.object(store, 'write', side_effect=edit_then_write):
+            with self.assertRaisesRegex(base.StoreError, 'changed externally before replacement'):
+                recover(journal['transaction_ref'], 'complete')
+        self.assertEqual(read_journal(), journal)
+        self.assertEqual(target.read_bytes(), b'SYNTHETIC late edit')
+        self.assertIsNone(store.load()['published_anchor'])
+
     def test_rolled_back_distillation_only_allows_a_later_owned_unit(self):
         store, act, recover, targets, read_journal = self.trial('distill')
         fixed = store.root / targets[0]

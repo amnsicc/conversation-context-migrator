@@ -124,6 +124,7 @@ class Store:
         self.journal_path = self.home / '.状态/journal.json'
         self.project_baseline = self.root / '.状态/project-baseline.json'
         self.interruption_path = self.home / '.状态/interruption.json'
+        self._fusion_write_guard = None
 
     def safe(self, path):
         path = Path(path)
@@ -162,6 +163,9 @@ class Store:
                 f.flush()
                 os.fsync(f.fileno())
             self.safe(path)
+            guard = self._fusion_write_guard
+            if guard is not None and guard[0] == path:
+                require(self.file_hash(path) == guard[1], 'Recovery target changed externally before replacement', 3)
             os.replace(temp, path)
         finally:
             if temp is not None and temp.exists():
@@ -1584,7 +1588,7 @@ class Store:
         with self.locked():
             require(not self.pending(), 'Pending project transaction must be recovered first', 3)
             self.require_inheritance_unpaused()
-            value, _ = self.catalog_baseline()
+            value, current = self.catalog_baseline()
             event_path = self.event_path(event_id)
             if event_path.exists():
                 event = read_json(event_path)
@@ -1639,10 +1643,12 @@ class Store:
                          registered_source_root=str(source_root))
             outputs = catalog.render_directories(value, receiver)
             outputs['.状态/catalog.json'] = encode(value)
-            baseline = self.planned_baseline(value, outputs, 'inherit', ref)
-            targets = [(event_path.relative_to(self.root).as_posix(), encode(event)), *outputs.items(),
-                       ('.状态/project-baseline.json', baseline)]
-            self.start_fusion_transaction('inherit', ref, targets, event_id=event_id,
+            prior, before = self.fusion_directory_before(current)
+            event_target = event_path.relative_to(self.root).as_posix()
+            before[event_target] = None
+            baseline = self.planned_baseline(value, outputs, 'inherit', ref, prior)
+            targets = [(event_target, encode(event)), *outputs.items(), ('.状态/project-baseline.json', baseline)]
+            self.start_fusion_transaction('inherit', ref, targets, before, event_id=event_id,
                                           source_chat_key=source_key, receiver_chat_key=receiver)
             return {'status': 'recorded', 'event': event, 'edge': edge, 'transaction_ref': ref}
 
@@ -1793,7 +1799,7 @@ class Store:
         if later['status'] == 'committed':
             self.check_fusion_receipt(later, 'committed')
 
-    def start_fusion_transaction(self, kind, ref, targets, **identity):
+    def start_fusion_transaction(self, kind, ref, targets, expected_before, **identity):
         base = self.fusion_location(kind, ref)
         path = base / 'journal.json'
         if self.safe(path).exists():
@@ -1805,7 +1811,8 @@ class Store:
                    'thread_id': self.thread, 'transaction_ref': ref, 'transaction_id': transaction_id,
                    'created_at': now(), 'status': 'pending', 'operations': [], **identity}
         for i, (target, data) in enumerate(targets):
-            before = self.file_hash(self.root / target)
+            before = expected_before[target]
+            require(self.file_hash(self.root / target) == before, 'Transaction target changed since verification', 3)
             folder = base / transaction_id
             snapshot = folder / 'after' / str(i)
             backup = folder / 'before' / str(i)
@@ -1818,6 +1825,8 @@ class Store:
                 'snapshot': snapshot.relative_to(self.root).as_posix(),
                 'backup': backup.relative_to(self.root).as_posix() if before is not None else None})
         self.validate_fusion_journal(journal)
+        require(all(self.file_hash(self.root / op['target']) == op['before'] for op in journal['operations']),
+                'Transaction target changed during backup preparation', 3)
         self.write(path, encode(journal))
         return self.apply_fusion_transaction(journal, 'complete')
 
@@ -1837,18 +1846,27 @@ class Store:
                     'Recovery snapshot or backup changed', 3)
         ops = journal['operations']
         self.check_fusion_snapshot_effect(journal)
+        require(all(self.file_hash(self.root / op['target']) in (op['before'], op['after']) for op in ops),
+                'Recovery target changed externally after preflight', 3)
         field = 'after' if mode == 'complete' else 'before'
         for op in ops if mode == 'complete' else reversed(ops):
             target = self.safe(self.root / op['target'])
             expected = op[field]
-            if self.file_hash(target) == expected:
+            current = self.file_hash(target)
+            require(current in (op['before'], op['after']),
+                    'Recovery target changed externally after preflight', 3)
+            if current == expected:
                 continue
             if expected is None:
                 target.unlink()
             else:
                 source = self.safe(self.root / op['snapshot' if mode == 'complete' else 'backup'])
                 require(digest(data := source.read_bytes()) == expected, 'Recovery bytes changed', 3)
-                self.write(target, data)
+                self._fusion_write_guard = (target, current)
+                try:
+                    self.write(target, data)
+                finally:
+                    self._fusion_write_guard = None
         require(all(self.file_hash(self.root / o['target']) == o[field] for o in ops),
                 'Transaction targets differ from requested terminal outcome', 3)
         if not receipt.exists():
@@ -1932,10 +1950,20 @@ class Store:
                     'Rolled-back chat directory or handover was edited externally', 3)
         return {'status': journal['status'], 'kind': kind, 'transaction_ref': ref, 'already_recovered': True}
 
-    def planned_baseline(self, value, outputs, kind, ref):
-        indexes = {}
-        if self.safe(self.project_baseline).exists():
-            indexes = read_json(self.project_baseline)['chat_indexes']
+    def fusion_directory_before(self, current):
+        prior = {}
+        if current is not None:
+            data = self.safe(self.project_baseline).read_bytes()
+            require(digest(data) == current['sha256'], 'Project baseline changed since verification', 3)
+            prior = json.loads(data)
+        before = {f'{self.thread}/对话目录.md': prior.get('chat_indexes', {}).get(f'{self.thread}/对话目录.md'),
+                  '项目目录.md': prior.get('project_index_sha256'),
+                  '.状态/catalog.json': prior.get('catalog_sha256'),
+                  '.状态/project-baseline.json': current['sha256'] if current else None}
+        return prior, before
+
+    def planned_baseline(self, value, outputs, kind, ref, prior):
+        indexes = dict(prior.get('chat_indexes', {}))
         indexes[f'{self.thread}/对话目录.md'] = digest(outputs[f'{self.thread}/对话目录.md'])
         return encode({'schema_version': catalog.SCHEMA, 'revision': value['revision'],
                        'catalog_sha256': digest(outputs['.状态/catalog.json']),
@@ -1969,10 +1997,15 @@ class Store:
         final.update(status='published', phase_number=number, distill_number=number, published_anchor=anchor,
                      updated_at=now(), revision=s['revision'] + 1)
         final['publications'].append(publication)
-        baseline = self.planned_baseline(json.loads(outputs['.状态/catalog.json']), outputs, 'distill', batch)
-        targets = [*outputs.items(), ('.状态/project-baseline.json', baseline),
-                   (f'{self.thread}/.状态/state.json', encode(final))]
-        self.start_fusion_transaction('distill', batch, targets, number=number, anchor=anchor,
+        prior, before = self.fusion_directory_before(current)
+        state_target = f'{self.thread}/.状态/state.json'
+        before[destinations['stage']] = None
+        before[destinations['handover']] = (s['publications'][-1]['formal_hashes']['接手单元.md']
+                                             if s['publications'] else None)
+        before[state_target] = digest(encode(s))
+        baseline = self.planned_baseline(json.loads(outputs['.状态/catalog.json']), outputs, 'distill', batch, prior)
+        targets = [*outputs.items(), ('.状态/project-baseline.json', baseline), (state_target, encode(final))]
+        self.start_fusion_transaction('distill', batch, targets, before, number=number, anchor=anchor,
                                       content_hash=snap['content_hash'])
         return {'status': 'published', 'batch_id': batch, 'publication': publication}
 
