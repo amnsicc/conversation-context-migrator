@@ -46,8 +46,8 @@ class RecoveryTests(unittest.TestCase):
         self.addCleanup(t.doCleanups)
         return t
 
-    def trial(self, kind):
-        t = self.new_fixture()
+    def trial(self, kind, receiver=None):
+        t = receiver or self.new_fixture()
         self.t = t
         store = t.store
         if kind == 'distill':
@@ -265,6 +265,42 @@ else:
                 result = recover(ref, mode)
                 self.assertEqual(result['status'], 'committed' if mode == 'complete' else 'rolled_back')
                 self.assertFalse(store.pending())
+
+    def test_recovery_refuses_drift_in_another_chats_formal_files(self):
+        self.shared_source()
+        for kind in ('distill', 'inherit'):
+            for mode in ('complete', 'rollback'):
+                with self.subTest(kind=kind, mode=mode):
+                    peer = self.new_fixture()
+                    peer_batch = self.core_source(peer)
+                    peer.store.execute('publish', batch=peer_batch)
+                    receiver = self.new_fixture()
+                    receiver.project = peer.project
+                    receiver.store = base.Store(str(peer.project), receiver.thread)
+                    store, act, recover, targets, read_journal = self.trial(kind, receiver)
+                    write = store.write
+
+                    def interrupt(path, data):
+                        if path == store.root / targets[1]:
+                            raise OSError('SYNTHETIC interrupt before second target')
+                        write(path, data)
+
+                    with patch.object(store, 'write', side_effect=interrupt), self.assertRaises(OSError):
+                        act()
+                    journal = read_journal()
+                    name = '接手单元.md' if mode == 'complete' else '对话目录.md'
+                    external = peer.store.home / name
+                    original = external.read_bytes()
+                    external.write_bytes(b'SYNTHETIC another chat was edited')
+                    hashes = {p: store.file_hash(store.root / p) for p in targets}
+                    with self.assertRaisesRegex(base.StoreError, 'Project dependency changed'):
+                        recover(journal['transaction_ref'], mode)
+                    self.assertEqual(read_journal(), journal)
+                    self.assertEqual({p: store.file_hash(store.root / p) for p in targets}, hashes)
+                    self.assertEqual(external.read_bytes(), b'SYNTHETIC another chat was edited')
+                    external.write_bytes(original)
+                    outcome = 'committed' if mode == 'complete' else 'rolled_back'
+                    self.assertEqual(recover(journal['transaction_ref'], mode)['status'], outcome)
 
     def test_publish_rejects_edit_between_formal_check_and_backup(self):
         t = self.new_fixture()

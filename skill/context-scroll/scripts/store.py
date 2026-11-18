@@ -1846,6 +1846,7 @@ class Store:
                     'Recovery snapshot or backup changed', 3)
         ops = journal['operations']
         self.check_fusion_snapshot_effect(journal)
+        self.check_fusion_project_dependencies(journal)
         require(all(self.file_hash(self.root / op['target']) in (op['before'], op['after']) for op in ops),
                 'Recovery target changed externally after preflight', 3)
         field = 'after' if mode == 'complete' else 'before'
@@ -1869,6 +1870,7 @@ class Store:
                     self._fusion_write_guard = None
         require(all(self.file_hash(self.root / o['target']) == o[field] for o in ops),
                 'Transaction targets differ from requested terminal outcome', 3)
+        self.check_fusion_project_dependencies(journal)
         if not receipt.exists():
             self.write(receipt, encode({'journal_sha256': self.fusion_identity(journal), 'outcome': outcome,
                                         'effects': {o['target']: o[field] for o in ops}, 'finished_at': now()}))
@@ -1877,6 +1879,38 @@ class Store:
         self.write(self.fusion_location(journal['kind'], journal['transaction_ref']) / 'journal.json', encode(terminal))
         return {'status': outcome, 'kind': journal['kind'], 'transaction_ref': journal['transaction_ref'],
                 'recovery': mode}
+
+    def check_fusion_project_dependencies(self, journal):
+        """Check formal files carried forward without an operation in this journal."""
+        ops = journal['operations']
+        modified = {op['target'] for op in ops}
+        catalog_op = ops[4 if journal['kind'] == 'distill' else 3]
+        baseline_op = ops[5 if journal['kind'] == 'distill' else 4]
+
+        def snapshot(op):
+            data = self.safe(self.root / op['snapshot']).read_bytes()
+            require(digest(data) == op['after'], 'Recovery dependency snapshot changed', 3)
+            return json.loads(data)
+
+        value = snapshot(catalog_op)
+        baseline = snapshot(baseline_op)
+        expected = dict(baseline['chat_indexes'])
+        for chat in value['chats']:
+            handover = chat['handover']
+            expected[f'{chat["thread_id"]}/接手单元.md'] = handover['sha256'] if handover else None
+            expected.update((unit['path'], unit['sha256']) for unit in chat['distill_units'])
+        for path, sha in expected.items():
+            if path not in modified:
+                require(self.file_hash(self.root / path) == sha, 'Project dependency changed: ' + path, 3)
+        for edge in value['edges']:
+            project_id, _, thread = edge['receiver_chat_key'].partition(':')
+            if project_id != value['project_id']:
+                continue
+            owner = self if thread == self.thread else Store(str(self.project), thread)
+            for event_id in edge['event_refs']:
+                path = owner.event_path(event_id).relative_to(self.root).as_posix()
+                if path not in modified:
+                    owner.verify_indexed_event(event_id, edge)
 
     def check_fusion_snapshot_effect(self, journal):
         ops = journal['operations']
