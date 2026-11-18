@@ -1,4 +1,5 @@
 """Validation and deterministic rendering of the registered metadata only."""
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -48,6 +49,12 @@ def strings(value, name):
 def unique(items, name):
     check(len(set(items)) == len(items), f'Duplicate {name}')
     return set(items)
+
+
+def event_filename(event_id):
+    match(event_id, TOKEN, 'event ID')
+    stable = hashlib.sha256(event_id.encode('ascii')).hexdigest()
+    return f'e-{stable}.json'
 
 
 def chat_key(project_id, thread):
@@ -260,10 +267,16 @@ def render_directories(catalog, key):
                            f'{m["saved_path"] or m["source_path"]}')
     for edge in sorted(c['edges'], key=lambda e: (e['source_chat_key'], e['receiver_chat_key'])):
         source, receiver = edge['source_chat_key'], edge['receiver_chat_key']
-        line = f'- {source} → {receiver} · 事件 ' + '、'.join(edge['event_refs'])
-        project.append(line)
+        receiver_thread = receiver.rsplit(':', 1)[1]
+        path = f'{receiver_thread}/.继承/events/'
+        label = f'- {source} → {receiver} · 事件 '
+        refs = edge['event_refs']
+        project.append(label + '、'.join(f'[{event}]({quote(path + event_filename(event))})' for event in refs))
         if key in (source, receiver):
-            chat.append(line)
+            local = '' if key == receiver else '../'
+            location = path.removeprefix(receiver_thread + '/') if key == receiver else path
+            chat.append(label + '、'.join(f'[{event}]({quote(local + location + event_filename(event))})'
+                                          for event in refs))
     if selected['pending_since_publication']:
         chat.append('- 发布后新增继承 ' + '、'.join(selected['pending_since_publication']))
     return {selected['directory_path']: ('\n'.join(chat) + '\n').encode('utf-8'),

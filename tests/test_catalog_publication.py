@@ -113,6 +113,8 @@ class CatalogPublicationTests(FusionCase):
         self.review('stage', candidate, missing=True, code=3)
         self.review('stage', candidate, reviewer='SYNTHETIC-same')
         self.review('handover', candidate, reviewer='SYNTHETIC-same', code=3)
+        self.review('handover', candidate, reviewer='SYNTHETIC-same ', code=2)
+        self.review('handover', candidate, reviewer='SYNTHETIC-same\u200b', code=2)
         for revision in (1, 2):
             self.save(f'SYNTHETIC revision {revision}')
             new = self.prepare()

@@ -778,8 +778,11 @@ class Store:
             raise StoreError('Invalid project baseline: ' + str(exc), 3) from exc
         return value, {'sha256': baseline_hash, 'revision': value['revision']}
 
+    def event_path(self, event_id):
+        return self.safe(self.home / '.继承/events' / catalog.event_filename(event_id))
+
     def verify_indexed_event(self, event_id, edge):
-        path = self.safe(self.home / '.继承/events' / f'{event_id}.json')
+        path = self.event_path(event_id)
         require(path.is_file(), 'Indexed inheritance event is missing', 3)
         event = read_json(path)
         journal = self.read_fusion_journal('inherit', event['transaction_ref'])
@@ -938,6 +941,16 @@ class Store:
         if not value or not any(c['thread_id'] == self.thread for c in value['chats']):
             require(self.file_hash(directory) is None, 'Untracked chat directory', 3)
 
+    @staticmethod
+    def check_reviewer_identity(value):
+        require(isinstance(value, str) and value and value.isprintable() and
+                not any(char.isspace() for char in value), 'Invalid reviewer identity')
+        try:
+            parsed = uuid.UUID(value)
+        except ValueError:
+            return
+        require(str(parsed) == value, 'Use canonical reviewer UUID')
+
     def check_artifact_coverage(self, s, review):
         role = review.get('role')
         require(role in ('stage', 'handover'), 'Invalid review role')
@@ -946,7 +959,8 @@ class Store:
         reports = review.get('supporting_reports', [])
         require(isinstance(reports, list) and len(reports) <= 2, 'Invalid supporting reports', 3)
         covered = {}
-        identities = {review.get('reviewer_id')} if isinstance(review.get('reviewer_id'), str) else set()
+        self.check_reviewer_identity(review.get('reviewer_id'))
+        identities = {review['reviewer_id']}
         for report in [review, *reports]:
             if report is not review:
                 require(isinstance(report, dict) and report.get('role') == 'support' and
@@ -954,7 +968,8 @@ class Store:
                         report.get('content_hash') == review['content_hash'] and
                         report.get('thread_id') == self.thread and report.get('batch_id') == s['batch_id'],
                         'Supporting review identity or content hash mismatch', 3)
-                for key in ('reviewer_id', 'message_ref', 'capacity_reason', 'scope', 'summary'):
+                self.check_reviewer_identity(report.get('reviewer_id'))
+                for key in ('message_ref', 'capacity_reason', 'scope', 'summary'):
                     require(isinstance(report.get(key), str) and report[key].strip(),
                             'Supporting review lacks ' + key, 3)
                 require(report['reviewer_id'] not in identities, 'Duplicate supporting reviewer', 3)
@@ -1522,7 +1537,7 @@ class Store:
             require(not self.pending(), 'Pending project transaction must be recovered first', 3)
             self.require_inheritance_unpaused()
             value, _ = self.catalog_baseline()
-            event_path = self.safe(self.home / '.继承/events' / f'{event_id}.json')
+            event_path = self.event_path(event_id)
             if event_path.exists():
                 event = read_json(event_path)
                 require(encode({k: v for k, v in event.items() if k not in reserved}) == encode(receipt) and
@@ -1619,7 +1634,8 @@ class Store:
             return [f'{self.thread}/蒸馏单元/蒸馏-{number:03d}.md', f'{self.thread}/接手单元.md',
                     chat, project, cat, baseline, f'{self.thread}/.状态/state.json']
         event_id = catalog.match(journal.get('event_id'), catalog.TOKEN, 'event ID')
-        return [f'{self.thread}/.继承/events/{event_id}.json', chat, project, cat, baseline]
+        event = f'{self.thread}/.继承/events/{catalog.event_filename(event_id)}'
+        return [event, chat, project, cat, baseline]
 
     def validate_fusion_journal(self, journal):
         try:

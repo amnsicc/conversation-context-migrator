@@ -3,7 +3,9 @@
 `incremental_v1` 项目的机器目录位于 `上下文维护/.状态/catalog.json`。目录使用
 `inheritance-1`，项目身份由首次写入保存，对话身份使用 `project_id:canonical-uuid`。
 中文项目和对话目录由结构化元数据生成。没有正式接手的聊天也可以登记。
-双向关系保留各自的事件 ID，事件路径相对接收方聊天的 `.继承/events/`。
+双向关系保留各自的事件 ID。事件文件位于接收方聊天的 `.继承/events/`，
+文件名为 `e-<原始 ASCII 事件 ID 的 SHA256>.json`，正文和关系使用原始 ID。
+目录给出事件链接。Windows 忽略文件名大小写的行为不会合并两个事件。
 同项目出边可从项目目录查看。继承事务只更新接收方的对话目录。
 
 候选元数据包含 `chat`（title、summary、tags、keywords）、`stage` 和

@@ -1,5 +1,6 @@
 """SYNTHETIC fault injection across the exact 0.3 write targets."""
 from concurrent.futures import ThreadPoolExecutor, TimeoutError
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -60,7 +61,8 @@ class RecoveryTests(unittest.TestCase):
             act = lambda: store.commit_inheritance(receipt, 'SYNTHETIC-fault', instruction)
             recover = store.recover_inheritance
             journal_patterns = None
-            targets = [f'{t.thread}/.继承/events/SYNTHETIC-fault.json', f'{t.thread}/对话目录.md',
+            key = sha256(b'SYNTHETIC-fault').hexdigest()
+            targets = [f'{t.thread}/.继承/events/e-{key}.json', f'{t.thread}/对话目录.md',
                        '项目目录.md', '.状态/catalog.json', '.状态/project-baseline.json']
 
         def journal():

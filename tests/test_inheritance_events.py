@@ -149,6 +149,22 @@ class InheritanceEventTests(FusionCase):
         self.assertTrue(source.commit_inheritance(reverse, 'SYNTHETIC-reverse',
                                                   reverse_instruction)['already_recorded'])
 
+    def test_case_sensitive_event_ids_and_windows_device_names_have_distinct_files(self):
+        source = self.fixture_source()
+        receipt, instruction = self.receipt(source)
+        store = self.t.store
+        ids = ['SYNTHETIC-Event', 'SYNTHETIC-event', 'NUL']
+        for event_id in ids:
+            result = store.commit_inheritance(receipt, event_id, instruction)
+            self.assertEqual(result['event']['event_id'], event_id)
+        paths = list((store.home / '.继承/events').glob('*.json'))
+        self.assertEqual(len(paths), len(ids))
+        self.assertEqual(set(json.loads(path.read_bytes())['event_id'] for path in paths), set(ids))
+        for event_id in ids:
+            self.assertTrue(store.commit_inheritance(receipt, event_id, instruction)['already_recorded'])
+        value = json.loads((store.root / '.状态/catalog.json').read_bytes())
+        self.assertEqual(value['edges'][0]['event_refs'], ids)
+
     def test_inherit_rejects_unrelated_payload_for_direct_modes(self):
         source = self.fixture_source()
         for mode, span in [('direct_text', dict(kind='pages', start=50, end=60)),
