@@ -1413,6 +1413,8 @@ class Store:
         actual = self.inheritance_range(receipt.get('actual_range'))
         mode = receipt.get('read_mode')
         require(mode in ('direct_text', 'direct_image', 'delegate_summary'), 'Expected an actual content delivery')
+        require(actual['kind'] in ('full', 'lines') and (mode != 'direct_image' or actual['kind'] == 'full'),
+                'This delivery mode and range need a verified extraction adapter', 3)
         reference = Path(catalog.absolute(receipt.get('delivery_ref'), 'delivery_ref'))
         require(reference.is_file(), 'Delivery evidence file missing', 3)
         evidence_data = reference.read_bytes()
@@ -1438,6 +1440,7 @@ class Store:
         unit_id, material_version = receipt.get('source_unit_id'), receipt.get('material_version')
         require((unit_id is None) != (material_version is None), 'Specify one source unit or material version')
         if unit_id is not None:
+            require(mode != 'direct_image', 'Direct images require a registered image material', 3)
             catalog.match(unit_id, catalog.TOKEN, 'source unit ID')
             units = entry['distill_units'] + ([entry['handover']] if entry['handover'] else [])
             unit = next((u for u in units if u['unit_id'] == unit_id), None)
@@ -1450,6 +1453,9 @@ class Store:
                              if m['material_id'] in entry['material_ids'] and
                              (m['material_id'], m['version_id']) == (version.get('material_id'), version.get('version_id'))), None)
             require(material is not None, 'Unknown source material version', 3)
+            if mode == 'direct_image':
+                require((material['media_type'] or '').startswith('image/'),
+                        'Direct image delivery requires an image material', 3)
             expected_path = (source.safe(source.root / material['saved_path']) if material['saved_path'] else
                              Path(material['source_path']))
             expected_hash = material['sha256']
@@ -1457,25 +1463,31 @@ class Store:
         require(catalog.path_key(str(expected_path)) == catalog.path_key(str(source_path)) and
                 expected_hash == receipt['source_sha256'], 'Source version or path mismatch', 3)
         require(source_path.is_file(), 'Delivery source missing', 3)
-        if mode == 'direct_text' and actual['kind'] in ('full', 'lines'):
+        if mode == 'direct_text' or actual['kind'] == 'lines':
             data = source_path.read_bytes()
             require(digest(data) == expected_hash, 'Source bytes changed after delivery', 3)
+            text = data.decode('utf-8')
             if actual['kind'] == 'lines':
-                lines = data.decode('utf-8').splitlines(keepends=True)
+                lines = text.splitlines(keepends=True)
                 require(actual['end'] <= len(lines), 'Actual range exceeds source', 3)
                 data = ''.join(lines[actual['start'] - 1:actual['end']]).encode('utf-8')
-            require(digest(data) == receipt['delivered_hash'], 'Delivered text hash does not match actual range', 3)
+            if mode == 'direct_text':
+                require(digest(data) == receipt['delivered_hash'], 'Delivered text hash does not match actual range', 3)
         else:
             require(file_digest(source_path) == expected_hash, 'Source bytes changed after delivery', 3)
+        if mode != 'direct_text':
             payload = Path(catalog.absolute(delivery.get('payload_path'), 'delivered payload'))
             require(payload.is_file() and file_digest(payload) == receipt['delivered_hash'],
                     'Delivered payload missing or changed', 3)
-            if mode == 'delegate_summary':
+            if mode == 'direct_image':
+                require(receipt['delivered_hash'] == expected_hash, 'Delivered image differs from the bound source', 3)
+            else:
                 delegated = catalog.obj(receipt.get('delegation'), 'delegated summary provenance')
                 for field in ('agent_id', 'summary_path', 'limitations'):
                     catalog.string(delegated.get(field), field)
-                require(catalog.path_key(delegated['summary_path']) == catalog.path_key(str(payload)),
-                        'Delegated summary payload mismatch', 3)
+                require(catalog.path_key(delegated['summary_path']) == catalog.path_key(str(payload)) and
+                        self.inheritance_range(delegated.get('source_range')) == actual,
+                        'Delegated summary payload or source range mismatch', 3)
         require(source.catalog_baseline()[1] == source_baseline and not source.pending(),
                 'Source catalog changed during verification', 3)
         return source, project_id, digest(evidence_data)
@@ -1648,9 +1660,8 @@ class Store:
         if committed:
             require(self.file_hash(self.root / operation['target']) == operation['after'],
                     'Committed immutable target missing or changed', 3)
-        else:
-            require(self.file_hash(self.root / operation['target']) in (None, operation['after'])
-                    or journal['kind'] == 'distill', 'Rolled-back event target reappeared', 3)
+        elif journal['kind'] == 'inherit':
+            self.verify_rolled_back_event(journal, operation)
         if journal['kind'] == 'inherit' and committed:
             event = read_json(self.safe(self.root / operation['target']))
             require(all(event.get(k) == journal.get(k) for k in ('event_id', 'source_chat_key',
@@ -1671,6 +1682,22 @@ class Store:
                 if publication == publications[-1]:
                     require(state['published_anchor'] == publication['anchor'] and
                             state['distill_number'] == journal['number'], 'Committed anchor changed', 3)
+
+    def verify_rolled_back_event(self, journal, operation):
+        target = self.safe(self.root / operation['target'])
+        current_hash = self.file_hash(target)
+        if current_hash is None:
+            return
+        event = read_json(target)
+        ref = event.get('transaction_ref')
+        require(ref != journal['transaction_ref'], 'Rolled-back event target reappeared', 3)
+        later = self.read_fusion_journal('inherit', ref)
+        binding = later['operations'][0]
+        require(binding['target'] == operation['target'] and binding['after'] == current_hash and
+                later['event_id'] == journal['event_id'] and later['status'] in ('pending', 'committed'),
+                'Rolled-back event target has no later owning transaction', 3)
+        if later['status'] == 'committed':
+            self.check_fusion_receipt(later, 'committed')
 
     def start_fusion_transaction(self, kind, ref, targets, **identity):
         base = self.fusion_location(kind, ref)

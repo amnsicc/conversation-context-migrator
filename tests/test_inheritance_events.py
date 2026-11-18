@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
+from pathlib import Path
 
 from test_catalog_publication import FusionCase
 import test_store as base
@@ -147,6 +148,25 @@ class InheritanceEventTests(FusionCase):
         self.assertNotEqual(reverse['source_sha256'], new_receipt['source_sha256'])
         self.assertTrue(source.commit_inheritance(reverse, 'SYNTHETIC-reverse',
                                                   reverse_instruction)['already_recorded'])
+
+    def test_inherit_rejects_unrelated_payload_for_direct_modes(self):
+        source = self.fixture_source()
+        for mode, span in [('direct_text', dict(kind='pages', start=50, end=60)),
+                           ('direct_image', dict(kind='full'))]:
+            with self.subTest(mode=mode):
+                receipt, instruction = self.receipt(source, mode)
+                ref = receipt['delivery_ref']
+                delivery = json.loads(Path(ref).read_bytes())
+                payload = self.t.root / 'unrelated.txt'
+                payload.write_bytes(b'SYNTHETIC unrelated payload')
+                receipt.update(actual_range=span, read_mode=mode,
+                               delivered_hash=hashlib.sha256(payload.read_bytes()).hexdigest())
+                delivery.update(receipt={k: v for k, v in receipt.items() if k != 'delivery_ref'},
+                                approved_range=span, payload_path=str(payload))
+                self.t.jsonfile('delivery-' + mode + '.json', delivery)
+                with self.assertRaises(base.StoreError):
+                    self.t.store.commit_inheritance(receipt, 'SYNTHETIC-' + mode, instruction)
+                self.assertFalse((self.t.store.root / '.状态/catalog.json').exists())
 
     def test_inherit_rejects_out_of_scope_delivery(self):
         source = self.fixture_source()

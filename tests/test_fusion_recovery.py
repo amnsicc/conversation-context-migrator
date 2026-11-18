@@ -153,6 +153,32 @@ else:
                         self.assertEqual([store.file_hash(store.root / target) for target in targets], expected)
                         self.assertFalse(store.pending())
 
+    def test_rolled_back_inheritance_can_register_the_same_receipt_again(self):
+        self.shared_source()
+        store, act, recover, targets, read_journal = self.trial('inherit')
+        real_write = store.write
+
+        def fail(path, data):
+            if path == store.root / targets[1]:
+                raise OSError('SYNTHETIC interrupt after event')
+            real_write(path, data)
+
+        with patch.object(store, 'write', side_effect=fail), self.assertRaises(OSError):
+            act()
+        old = read_journal()
+        target = store.root / targets[0]
+        rolled_back_bytes = target.read_bytes()
+        recover(old['transaction_ref'], 'rollback')
+        self.assertFalse(target.exists())
+        registered = act()
+        self.assertFalse(store.pending())
+        self.assertTrue(act()['already_recorded'])
+        self.assertNotEqual(registered['transaction_ref'], old['transaction_ref'])
+        self.assertTrue(recover(old['transaction_ref'], 'rollback')['already_recovered'])
+        # Restoring the rejected original bytes must still raise a conflict.
+        target.write_bytes(rolled_back_bytes)
+        self.assertIn(store.thread, store.pending())
+
     def test_modified_target_and_snapshot_preserve_pending(self):
         self.shared_source()
         for kind in ('distill', 'inherit'):
