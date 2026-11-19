@@ -123,7 +123,7 @@ def assess_budget(estimates, context, reserve_tokens):
     return dict(status=status, added_lower=lower, added_upper=upper, available_after_reserve=available,
                 remaining_after_read=available - upper if available is not None and upper is not None else None,
                 compaction_safety=status if fresh and known_line else 'unknown',
-                unknown_items=unknown, basis={'reserve_tokens': reserve_tokens, 'context': context.copy()})
+                unknown_items=list(dict.fromkeys(unknown)), basis={'reserve_tokens': reserve_tokens, 'context': context.copy()})
 
 
 def age_seconds(value):

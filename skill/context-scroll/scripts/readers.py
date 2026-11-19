@@ -83,7 +83,7 @@ def _docx(data):
     body = root.find(namespace + 'body')
     if body is None:
         raise Unsupported('Missing DOCX body')
-    separators = {'tab': '\t', 'br': '\n', 'cr': '\n'}
+    separators = {'tab': '\t', 'br': '\n', 'cr': '\n', 'noBreakHyphen': '\u2011', 'softHyphen': '\u00ad'}
     return '\n'.join(''.join(node.text or '' if node.tag == namespace + 't'
                               else separators.get(node.tag.removeprefix(namespace), '')
                               for node in paragraph.iter())

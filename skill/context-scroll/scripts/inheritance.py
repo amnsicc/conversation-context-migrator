@@ -119,6 +119,12 @@ def _response_cost(response, request, label):
     return _metadata_estimate(dict(response, ok=True), request, label)
 
 
+def _delivery_costs(response, request, label):
+    costs = [_response_cost(response, request, label), _wrapper(request, label + ':wrapper')]
+    upper = sum(x['upper'] for x in costs) if all(x['upper'] is not None for x in costs) else None
+    return upper, costs
+
+
 def _account_response(response, prior, request, context, label):
     """Measure the entire response, including its own budget and CLI envelope."""
     wrapper = _wrapper(request, label + ':wrapper')
@@ -193,13 +199,24 @@ def create_preflight(request, output_dir):
         overview_floor = upper
         overview_cost = measured
     overview['status'] = _overview_status(overview['budget'])
+    reported = overview.copy()
+    room = overview['budget']['available_after_reserve']
+    individual_upper = (sum(x['upper'] for x in overview_cost)
+                        if all(x['upper'] is not None for x in overview_cost) else None)
+    if room is not None and individual_upper is not None and individual_upper > room:
+        reported = dict(schema_version='preflight-1', status='preflight_budget_exceeded', preflight_id=ident,
+                        host_project=str(host.project), host_thread=host.thread, preflight_hash='0' * 64,
+                        reason='overview_budget', unreturned_page_count=len(ids),
+                        first_cursor=overview['first_cursor'], inventory_file='preflight.json')
+        _, overview_cost = _delivery_costs(reported, request, 'overview')
     del overview['preflight_hash']
+    del reported['preflight_hash']
     frozen = dict(request=request, discovery=discovery, overview=overview, overview_cost=overview_cost, pages=pages)
     checksum = digest(encode(frozen))
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=False)
     _write(root / 'preflight.json', dict(frozen=frozen, preflight_hash=checksum))
-    return dict(overview, preflight_hash=checksum)
+    return dict(reported, preflight_hash=checksum)
 
 
 def _load(root):
@@ -223,15 +240,40 @@ def _fresh(frozen):
 def _progress(root, checksum):
     path = Path(root) / 'progress.json'
     state = (_json(path) if path.exists() else
-             dict(preflight_hash=checksum, delivered=[], deliveries=[], acknowledgement_costs=[], acknowledgements={}))
+             dict(preflight_hash=checksum, delivered=[], deliveries=[], report_costs=[], acknowledgements={}))
     if state.get('preflight_hash') != checksum:
         raise Conflict('Progress belongs to another preflight')
     return state
 
 
 def preflight_status(preflight_dir):
-    frozen, checksum = _load(preflight_dir)
-    state = _progress(preflight_dir, checksum)
+    root = Path(preflight_dir)
+    with lock_file(root / '.lock'):
+        frozen, checksum = _load(root)
+        state = _progress(root, checksum)
+        result = _status(frozen, checksum, state)
+        return _report(root, frozen, state, result, 'status')
+
+
+def _report(root, frozen, state, result, kind, *, context=None):
+    request = frozen['request']
+    if context is None:
+        context = _same_context(request['context'], request)
+    label = 'selection_response' if kind == 'select' else kind + ':response'
+    _, costs = _delivery_costs(result, request, label)
+    budget = assess_budget(_delivered_costs(frozen, state) + costs, context, request['reserve_tokens'])
+    if budget['status'] == 'over_budget' and result['status'] not in ('needs_decision', 'stale'):
+        result = dict(schema_version=result['schema_version'], status='needs_decision',
+                      reason='response_budget', preflight_hash=state['preflight_hash'],
+                      preflight_id=frozen['overview']['preflight_id'], inventory_file='preflight.json',
+                      available_after_reserve=budget['available_after_reserve'])
+        _, costs = _delivery_costs(result, request, label)
+    state['report_costs'].extend(costs)
+    _write(root / 'progress.json', state)
+    return result
+
+
+def _status(frozen, checksum, state):
     ids = [p['page_id'] for p in frozen['pages']]
     result = dict(frozen['overview'], preflight_hash=checksum, delivered_pages=state['delivered'],
                   processed_pages=[p for p, r in state['acknowledgements'].items() if r['processed']],
@@ -308,11 +350,7 @@ def acknowledge_page(preflight_dir, receipt):
         response = dict(schema_version='metadata-ack-1', status='acknowledged', preflight_hash=checksum,
                         preflight_id=frozen['overview']['preflight_id'], page_id=page_id,
                         processed=receipt['processed'], body_reads=0)
-        label = f'{page_id}:ack:{len(state["acknowledgement_costs"]) + 1}'
-        state['acknowledgement_costs'].extend([_response_cost(response, frozen['request'], label),
-                                               _wrapper(frozen['request'], label + ':wrapper')])
-        _write(root / 'progress.json', state)
-    return response
+        return _report(root, frozen, state, response, 'ack')
 
 
 
@@ -512,7 +550,7 @@ def _save_tiers(root, proposal):
                   partial_acceptance=proposal.get('partial_acceptance'))
     result['tiers_hash'] = digest(encode(result))
     _write(root / 'tiers.json', result)
-    return result
+    return _report(root, frozen, _progress(root, checksum), result, 'tiers')
 
 
 def _subtract(read, remove, index):
@@ -583,6 +621,10 @@ def _reading_estimate(read, item, request):
                     option['range']['end'] - 1) * step >= media['duration_seconds']:
                 raise Conflict('Sampled frame coordinates exceed video extent: ' + item['item_id'])
         return estimate_media(media, option, profile)
+    if mode == 'delegate_summary' and option['range']['kind'] in ('lines', 'pages'):
+        scope = extract_text(source, dict(option, mode='text'))
+        if scope.get('status') != 'ok' or scope.get('source_sha256') != sha:
+            raise Conflict('Cannot locate exact delegated reading scope: ' + item['item_id'])
     return estimate(profile, option, sha, reason='This read mode needs a separately verified cost adapter')
 
 
@@ -602,7 +644,7 @@ def _selection_costs(rows, index, request, *, strict):
 
 def _delivered_costs(frozen, progress):
     return (frozen['overview_cost'] + [cost for entry in progress['deliveries'] for cost in entry['costs']]
-            + progress['acknowledgement_costs'])
+            + progress['report_costs'])
 
 
 def select_scope(preflight_dir, selection, context):
@@ -654,34 +696,47 @@ def _select_scope(root, selection, context):
     try:
         costs = _selection_costs(rows, index, request, strict=True)
     except Conflict as exc:
-        return dict(schema_version='selection-1', status='needs_decision', reason=str(exc), preflight_hash=checksum,
-                    host_thread=request['host_thread'], resolved_items=rows, partial=partial,
-                    unprocessed_pages=omitted, content_reads=0)
+        result = dict(schema_version='selection-1', status='needs_decision', reason=str(exc), preflight_hash=checksum,
+                      host_thread=request['host_thread'], resolved_items=rows, partial=partial,
+                      unprocessed_pages=omitted, content_reads=0)
+        return _report(root, frozen, _progress(root, checksum), result, 'select',
+                       context=_same_context(context, request))
     _fresh(frozen)
     progress = _progress(root, checksum)
     observation = _same_context(context, request)
     # A fresh observation can already include model processing. Charge every delivered page
     # as a conservative upper bound when overlap with measured use is unknown.
-    costs += _delivered_costs(frozen, progress)
-    budget = assess_budget(costs, observation, request['reserve_tokens'])
-    result = dict(schema_version='selection-1', status='planned' if budget['status'] == 'fit' else 'needs_decision',
+    total_costs = costs + _delivered_costs(frozen, progress)
+    result = dict(schema_version='selection-1', status='planned_with_unknown_risk',
                   selection_id=uuid4().hex, preflight_hash=checksum, tiers_hash=tiers['tiers_hash'],
                   host_thread=request['host_thread'], host_project=request['host_project'], intent=request['intent'],
                   tier=tier, add=add, remove=remove, instruction_ref=instruction, user_text=user_text,
                   resolved_items=rows, selected_ids=sorted({row['item_id'] for row in rows}),
                   versions={row['item_id']: index[row['item_id']].get('sha256') for row in rows},
-                  costs=costs, budget=budget, partial=partial, unprocessed_pages=omitted, content_reads=0)
-    if selection.get('risk_acceptance') is not None:
-        acceptance = obj(selection['risk_acceptance'], 'risk acceptance')
+                  costs=costs, partial=partial, unprocessed_pages=omitted, content_reads=0)
+    scope = {key: result[key] for key in ('preflight_hash', 'tiers_hash', 'intent', 'versions',
+                                        'resolved_items', 'instruction_ref', 'user_text')}
+    result['scope_hash'] = digest(encode(scope))
+    acceptance = selection.get('risk_acceptance')
+    if acceptance is not None:
+        result['risk_acceptance'] = obj(acceptance, 'risk acceptance')
+    result, _ = _account_response(dict(result, selection_hash='0' * 64), total_costs, request,
+                                  observation, 'selection_response')
+    budget = result['budget']
+    result['status'] = 'planned' if budget['status'] == 'fit' else 'needs_decision'
+    if acceptance is not None:
         string(acceptance.get('instruction_ref'), 'risk source')
         string(acceptance.get('user_text'), 'risk original text')
         check(budget['status'] == 'unknown' and acceptance.get('unknown_items') == budget['unknown_items']
-              and acceptance.get('preflight_hash') == checksum, 'Risk acceptance must bind the actual unknown items')
-        result['risk_acceptance'] = acceptance
+              and acceptance.get('preflight_hash') == checksum and acceptance.get('scope_hash') == result['scope_hash'],
+              'Risk acceptance must bind the selected scope and actual unknown items')
         result['status'] = 'planned_with_unknown_risk'
+    del result['selection_hash']
     result['selection_hash'] = digest(encode(result))
-    _write(root / f'{result["selection_id"]}.selection.json', result)
-    return result
+    response = _report(root, frozen, progress, result, 'select', context=observation)
+    if response == result:
+        _write(root / f'{result["selection_id"]}.selection.json', result)
+    return response
 
 
 class Parser(argparse.ArgumentParser):

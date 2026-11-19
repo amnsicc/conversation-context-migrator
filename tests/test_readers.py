@@ -21,15 +21,15 @@ class TestReaders(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             p = Path(directory) / '测试.docx'
             document = """<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
-            <w:body><w:p><w:r><w:t>正文</w:t><w:tab/><w:t>继续</w:t><w:br/><w:t>换行</w:t></w:r></w:p>
+            <w:body><w:p><w:r><w:t>正文</w:t><w:tab/><w:t>继续</w:t><w:br/><w:t>换行</w:t><w:noBreakHyphen/><w:t>词</w:t><w:softHyphen/><w:t>尾</w:t></w:r></w:p>
             <w:tbl><w:tr><w:tc><w:p><w:r><w:t>表格</w:t></w:r></w:p></w:tc></w:tr></w:tbl></w:body></w:document>"""
             with ZipFile(p, 'w') as archive:
                 archive.writestr('word/document.xml', document.encode())
                 archive.writestr('word/footnotes.xml', 'SYNTHETIC footnote')
             found = extract_text(p, {})
-            self.assertEqual(found['text'], '正文\t继续\n换行\n表格')
+            self.assertEqual(found['text'], '正文\t继续\n换行‑词­尾\n表格')
             selected = extract_text(p, {'range': {'kind': 'lines', 'start': 2, 'end': 2}})
-            self.assertEqual(selected['text'], '换行\n')
+            self.assertEqual(selected['text'], '换行‑词­尾\n')
             self.assertIn('footnotes', found['excluded'])
             self.assertEqual(extract_text(p, {'range': {'kind': 'pages', 'start': 1, 'end': 1}})['status'], 'unavailable')
 

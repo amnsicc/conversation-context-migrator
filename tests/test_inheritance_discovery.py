@@ -132,3 +132,18 @@ class TestDiscovery(unittest.TestCase):
         self.assertEqual(read_metadata_page(self.output, first['next_cursor'])['status'], 'needs_decision')
         with self.assertRaisesRegex(ValueError, 'exact page delivery'):
             read_metadata_page(self.output, None, approval=approval)
+
+    def test_status_response_is_charged_and_large_overview_is_compact(self):
+        _, _, unit = self.entries[0]
+        q = request(self.projects[1], unit)
+        q['profile']['wrapper_estimate'] = {'lower': 0, 'upper': 0, 'basis': 'SYNTHETIC external wrapper'}
+        notice = create_preflight(q, self.output)
+        status = preflight_status(self.output)
+        page = read_metadata_page(self.output, None)
+        total = sum(len(encode(dict(response, ok=True))) for response in (notice, status, page))
+        self.assertGreaterEqual(page['budget']['added_upper'], total)
+        q['context']['window_tokens'] = q['context']['used_tokens'] + q['reserve_tokens'] + 850
+        compact = create_preflight(q, self.root / 'compact')
+        self.assertEqual(compact['reason'], 'overview_budget')
+        self.assertLessEqual(len(encode(dict(compact, ok=True))), 850)
+        self.assertGreater(compact['unreturned_page_count'], 0)

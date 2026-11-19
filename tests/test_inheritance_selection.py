@@ -132,3 +132,26 @@ class TestSelection(unittest.TestCase):
         for tier in tiers.values():
             tier['material_entries'] = [dict(item_id='material:M09:v1', decision='skip', reason='SYNTHETIC skip')]
         self.assertEqual(save_tiers(site, dict(preflight_hash=handle['preflight_hash'], tiers=tiers))['status'], 'ready')
+
+    def test_delegated_out_of_bounds_cannot_become_an_unknown_risk_plan(self):
+        tiers = self.save()
+        invalid = dict(item_id='material:M03:v1', read_option=dict(mode='delegate_summary',
+                      range=dict(kind='lines', start=99, end=100)))
+        result = self.select(tiers, add=[invalid], risk_acceptance={})
+        self.assertEqual(result['status'], 'needs_decision')
+        self.assertIn('delegated reading scope', result['reason'])
+
+    def test_known_delegated_range_accepts_only_bound_unknown_cost(self):
+        tiers = self.save()
+        option = dict(item_id='material:M03:v1', read_option=dict(mode='delegate_summary',
+                      range=dict(kind='lines', start=1, end=2)))
+        pending = self.select(tiers, add=[option])
+        self.assertEqual(pending['status'], 'needs_decision')
+        approval = dict(scope_hash=pending['scope_hash'], preflight_hash=pending['preflight_hash'],
+                        unknown_items=pending['budget']['unknown_items'],
+                        instruction_ref='SYNTHETIC:risk', user_text='SYNTHETIC accept this estimate risk')
+        accepted = self.select(tiers, add=[option], risk_acceptance=approval)
+        self.assertEqual(accepted['status'], 'planned_with_unknown_risk')
+        changed = dict(option, read_option=dict(option['read_option'], range=dict(kind='lines', start=2, end=3)))
+        with self.assertRaisesRegex(ValueError, 'selected scope'):
+            self.select(tiers, add=[changed], risk_acceptance=approval)
