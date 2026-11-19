@@ -1,0 +1,82 @@
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/context-scroll/scripts'))
+from inheritance import Conflict, acknowledge_page, create_preflight, read_metadata_page, save_tiers, select_scope
+from s2_fixture import A, material, put, read, request
+from store import encode
+
+
+class TestSelection(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        value, path, unit = put(self.root / 'source', 'p1', A)
+        for ident in ('M01', 'M03'):
+            value['materials'].append(material(self.root, ident, 'v1', 'one\ntwo\nthree\nfour\n'))
+        value['chats'][0]['material_ids'] = ['M01']
+        path.write_bytes(encode(value))
+        self.q = request(self.root, unit)
+        self.output = self.root / 'preflight'
+        self.handle = create_preflight(self.q, self.output)
+        cursor = None
+        while True:
+            page = read_metadata_page(self.output, cursor)
+            acknowledge_page(self.output, dict(preflight_hash=self.handle['preflight_hash'],
+                                               page_id=page['page_id'],
+                                               instruction_ref='SYNTHETIC:ack', processed=True))
+            cursor = page['next_cursor']
+            if cursor is None:
+                break
+        self.tiers = {name: dict(unit_reads=[read('p1:unit-p1')],
+                                 material_entries=[dict(read('material:M01:v1', 'lines', start=1, end=2),
+                                                        decision='read', reason='SYNTHETIC relevant')])
+                      for name in ('conservative', 'recommended', 'sufficient')}
+
+    def save(self):
+        return save_tiers(self.output, dict(preflight_hash=self.handle['preflight_hash'], tiers=self.tiers))
+
+    def select(self, plan, **delta):
+        choice = dict(dict(preflight_hash=self.handle['preflight_hash'], tiers_hash=plan['tiers_hash'],
+                           tier='recommended', instruction_ref='SYNTHETIC:U2',
+                           user_text='SYNTHETIC 推荐档加 M03 全文'), **delta)
+        return select_scope(self.output, choice, self.q['context'])
+
+    def test_recommended_plus_named_material_is_in_final_selection(self):
+        tiers = self.save()
+        chosen = self.select(tiers, add=[read('material:M03:v1')])
+        self.assertEqual(chosen['status'], 'planned')
+        self.assertEqual(set(chosen['selected_ids']), {'p1:unit-p1', 'material:M01:v1', 'material:M03:v1'})
+        self.assertEqual(chosen['content_reads'], 0)
+        self.assertEqual(self.select(tiers, remove=[{'item_id': 'material:M01:v1'}])['selected_ids'], ['p1:unit-p1'])
+
+    def test_overlap_subtraction_and_bad_entry_removal(self):
+        tiers = self.save()
+        chosen = self.select(tiers, add=[read('material:M01:v1', 'lines', start=2, end=4)])
+        item = next(r for r in chosen['resolved_items'] if r['item_id'] == 'material:M01:v1')
+        self.assertEqual(item['read_option']['range'], {'kind': 'lines', 'start': 1, 'end': 4})
+        cut = self.select(tiers, remove=[read('material:M01:v1', 'lines', start=2, end=2)])
+        item = next(r for r in cut['resolved_items'] if r['item_id'] == 'material:M01:v1')
+        self.assertEqual(item['read_option']['range'], {'kind': 'lines', 'start': 1, 'end': 1})
+        with self.assertRaisesRegex(Conflict, 'Entry change'):
+            self.select(tiers, remove=[{'item_id': 'p1:unit-p1'}])
+
+    def test_tiers_require_attached_cards_and_nested_ranges(self):
+        self.tiers['recommended']['material_entries'] = []
+        with self.assertRaisesRegex(ValueError, 'omits'):
+            self.save()
+        self.tiers['recommended']['material_entries'] = [
+            dict(read('material:M01:v1', 'lines', start=2, end=3), decision='read', reason='SYNTHETIC different')]
+        with self.assertRaisesRegex(ValueError, 'not nested'):
+            self.save()
+
+    def test_material_bytes_change_prevents_plan(self):
+        tiers = self.save()
+        (self.root / 'M01v1.txt').write_text('SYNTHETIC replaced')
+        result = self.select(tiers)
+        self.assertEqual(result['status'], 'needs_decision')
+        self.assertIn('Source bytes changed', result['reason'])
+

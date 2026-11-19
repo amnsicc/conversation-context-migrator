@@ -1,0 +1,652 @@
+"""Freeze and page registered metadata, then resolve a read plan. No delivery."""
+import argparse
+from copy import deepcopy
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+from uuid import uuid4
+
+from budget import age_seconds, assess_budget, estimate, observe_context
+from catalog import (array, catalog_snapshot, chat_key, check, discover_catalogs, integer, match, obj,
+                     SHA, string)
+from readers import normalize_range
+from store import Store, StoreError, digest, encode, lock_file
+
+
+class Conflict(ValueError):
+    pass
+
+
+def _json(path):
+    return obj(json.loads(Path(path).read_bytes()), 'JSON input')
+
+
+def _write(path, value):
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            temporary = Path(stream.name)
+            stream.write(encode(value))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def _same_context(context, request):
+    profile = request['profile']
+    if profile.get('transcript_path'):
+        return observe_context(Path(request['host_project']), request['host_thread'], profile)
+    result = context.copy()
+    ttl = profile.get('observation_max_age_seconds')
+    age = age_seconds(context.get('observed_at'))
+    if (context.get('thread_id') != request['host_thread'] or context.get('model') != profile.get('target_model')
+            or not isinstance(context.get('observed_ref'), str) or not context['observed_ref'].strip()
+            or type(ttl) is not int or not ttl
+            or age is None or not 0 <= age <= ttl):
+        result['freshness'] = 'unknown'
+    return result
+
+
+def _metadata_estimate(value, request, label, *, text=None):
+    payload = encode(value) if text is None else text.encode('utf-8')
+    profile = request['profile']
+    basis = profile.get('metadata_byte_bound_basis')
+    if isinstance(basis, str) and basis.strip():
+        return dict(estimate(profile, {'mode': 'metadata', 'range': {'kind': 'full'}}, digest(payload),
+                             (0, len(payload)), 'UTF-8 byte upper bound'),
+                    item_id=label, assumptions=[basis])
+    return dict(estimate(profile, source_sha256=digest(payload), reason='Metadata token upper bound unavailable'),
+                item_id=label)
+
+
+def _wrapper(request, label):
+    value = request['profile'].get('wrapper_estimate')
+    profile = request['profile']
+    if isinstance(value, dict) and type(value.get('lower')) is int and type(value.get('upper')) is int and value.get('basis'):
+        return dict(estimate(profile, bounds=(value['lower'], value['upper']), method='configured wrapper interval'),
+                    item_id=label, assumptions=[value['basis']])
+    return dict(estimate(profile, reason='Wrapper estimate unavailable'), item_id=label)
+
+
+_FIELDS = ('projects', 'chats', 'unit_entries', 'materials', 'edges', 'warnings')
+
+
+def _page(preflight_id, project, entries, index, versions, continuation, request):
+    result = dict(schema_version='metadata-page-1', status='delivered_metadata', preflight_id=preflight_id,
+                  project_id=project, page_id=f'{preflight_id}:{index}', cursor=f'{preflight_id}:{index}',
+                  next_cursor=None, source_versions=versions, continuation=continuation, **entries)
+    result['counts'] = {key: len(result[key]) for key in _FIELDS}
+    result['estimate'] = _metadata_estimate(result, request, result['page_id'])
+    return result
+
+
+def _pages(discovery, request, ident):
+    limit = integer(request.get('page_max_bytes', 16000), 'page_max_bytes', 1)
+    pages = []
+    keys = {c['chat_key']: c['chat_key'].partition(':')[0] for c in discovery['chats']}
+    groups = {}
+    for key in _FIELDS:
+        for entry in discovery[key]:
+            pid = entry.get('project_id') or keys.get(entry.get('chat_key')) or keys.get(entry.get('receiver_chat_key'))
+            groups.setdefault(pid, []).append((key, entry))
+    for pid, rows in groups.items():
+        entries = {key: [] for key in _FIELDS}
+        continuation = False
+        for key, row in rows:
+            entries[key].append(row)
+            if sum(map(len, entries.values())) > 1 and len(encode(entries)) > limit:
+                entries[key].pop()
+                pages.append(_page(ident, pid, entries, len(pages), discovery['source_versions'], continuation, request))
+                entries = {key: [] for key in _FIELDS}
+                entries[key].append(row)
+                continuation = True
+        if any(entries.values()):
+            pages.append(_page(ident, pid, entries, len(pages), discovery['source_versions'], continuation, request))
+    for i, page in enumerate(pages):
+        page['next_cursor'] = pages[i + 1]['cursor'] if i + 1 < len(pages) else None
+        raw = {k: v for k, v in page.items() if k != 'estimate'}
+        page['oversize'] = len(encode({k: page[k] for k in _FIELDS})) > limit
+        page['estimate'] = _metadata_estimate(dict(raw, oversize=page['oversize']), request, page['page_id'])
+    return pages
+
+
+def _page_cost(page, request):
+    # Measure the outgoing envelope as well as its metadata-only estimate.
+    return _metadata_estimate(page, request, page['page_id'])
+
+
+def create_preflight(request, output_dir):
+    request = deepcopy(obj(request, 'preflight request'))
+    for field in ('host_project', 'host_thread', 'intent', 'entry', 'instruction_ref'):
+        string(request.get(field), field)
+    host = Store(request['host_project'], request['host_thread'])
+    obj(request.get('profile'), 'profile')
+    obj(request.get('context'), 'context')
+    string(request['profile'].get('target_model'), 'target_model')
+    reserve = integer(request.get('reserve_tokens'), 'reserve_tokens')
+    roots = array(request.get('project_roots', []), 'project_roots')
+    discovery = discover_catalogs(Path(request['entry']), [Path(string(root, 'root')) for root in roots])
+    ident = uuid4().hex
+    pages = _pages(discovery, request, ident)
+    context = _same_context(request['context'], request)
+    counts = {key: len(discovery[key]) for key in _FIELDS}
+    overview = dict(schema_version='preflight-1', preflight_id=ident, host_project=str(host.project),
+                    host_thread=host.thread, counts=counts, source_versions=discovery['source_versions'],
+                    first_cursor=pages[0]['cursor'] if pages else None, page_count=len(pages),
+                    oversized_pages=[p['page_id'] for p in pages if p['oversize']],
+                    coverage_limit=discovery['coverage_limit'], body_reads=0, events_recorded=0)
+    costs = [_metadata_estimate(overview, request, 'overview'), _wrapper(request, 'overview_wrapper')]
+    for page in pages:
+        costs += [_page_cost(page, request), _wrapper(request, page['page_id'] + ':wrapper')]
+    assessment = assess_budget(costs, context, reserve)
+    overview.update(budget=assessment, status='scanned' if assessment['status'] == 'fit' else
+                    'preflight_budget_exceeded' if assessment['status'] == 'over_budget' else 'needs_decision',
+                    delivered_pages=[], unreturned_pages=[p['page_id'] for p in pages],
+                    processed_pages=[], content_reads=0)
+    frozen = dict(request=request, discovery=discovery, overview=overview, pages=pages)
+    checksum = digest(encode(frozen))
+    root = Path(output_dir)
+    root.mkdir(parents=True, exist_ok=False)
+    _write(root / 'preflight.json', dict(frozen=frozen, preflight_hash=checksum))
+    return dict(overview, preflight_hash=checksum)
+
+
+def _load(root):
+    value = _json(Path(root) / 'preflight.json')
+    frozen = value['frozen']
+    if value['preflight_hash'] != digest(encode(frozen)):
+        raise Conflict('Frozen metadata hash changed')
+    return frozen, value['preflight_hash']
+
+
+def _fresh(frozen):
+    try:
+        for version in frozen['discovery']['source_versions']:
+            _, current = catalog_snapshot(version['root'])
+            if current != version:
+                raise Conflict('Source catalog version changed: ' + version['root'])
+    except (OSError, ValueError, StoreError) as exc:
+        raise Conflict('Preflight source unavailable or stale: ' + str(exc)) from exc
+
+
+def _progress(root, checksum):
+    path = Path(root) / 'progress.json'
+    state = _json(path) if path.exists() else dict(preflight_hash=checksum, delivered=[], acknowledgements={})
+    if state.get('preflight_hash') != checksum:
+        raise Conflict('Progress belongs to another preflight')
+    return state
+
+
+def preflight_status(preflight_dir):
+    frozen, checksum = _load(preflight_dir)
+    state = _progress(preflight_dir, checksum)
+    ids = [p['page_id'] for p in frozen['pages']]
+    result = dict(frozen['overview'], preflight_hash=checksum, delivered_pages=state['delivered'],
+                  processed_pages=[p for p, r in state['acknowledgements'].items() if r['processed']],
+                  unreturned_pages=[i for i in ids if i not in state['delivered']], body_reads=0)
+    try:
+        _fresh(frozen)
+    except Conflict as exc:
+        return dict(result, status='stale', reason=str(exc))
+    if len(result['processed_pages']) == len(ids) and result['budget']['status'] == 'fit':
+        result['status'] = 'complete'
+    return result
+
+
+def read_metadata_page(preflight_dir, cursor):
+    root = Path(preflight_dir)
+    with lock_file(root / '.lock'):
+        frozen, checksum = _load(root)
+        _fresh(frozen)
+        pages, request = frozen['pages'], frozen['request']
+        cursor = cursor if cursor is not None else frozen['overview']['first_cursor']
+        page = next((p for p in pages if p['cursor'] == cursor), None)
+        check(page is not None, 'Cursor belongs to no frozen page')
+        state = _progress(root, checksum)
+        delivered = state['delivered']
+        cumulative = [p for p in pages if p['page_id'] in delivered or p == page]
+        costs = [_metadata_estimate(frozen['overview'], request, 'overview'), _wrapper(request, 'overview_wrapper')]
+        for record in cumulative:
+            costs += [_page_cost(record, request), _wrapper(request, record['page_id'] + ':wrapper')]
+        context = _same_context(request['context'], request)
+        if request['profile'].get('transcript_path') and context != frozen['overview']['budget']['basis']['context']:
+            # The live observation may already contain previous deliveries; keep charging their frozen
+            # allowance, so refreshed observations cannot accidentally credit the same page twice.
+            base = frozen['overview']['budget']['basis']['context']
+            if context.get('freshness') == 'fresh' and base.get('freshness') == 'fresh':
+                context = dict(context, used_tokens=max(context['used_tokens'], base['used_tokens']))
+        budget = assess_budget(costs, context, request['reserve_tokens'])
+        partial = request.get('partial_acceptance')
+        partial_approved = (isinstance(partial, dict) and isinstance(partial.get('instruction_ref'), str)
+                            and bool(partial['instruction_ref'].strip()) and isinstance(partial.get('user_text'), str)
+                            and bool(partial['user_text'].strip()))
+        if page['oversize'] or budget['status'] != 'fit' and not (budget['status'] == 'unknown' and partial_approved):
+            return dict(schema_version='metadata-page-1', status='needs_decision', preflight_id=page['preflight_id'],
+                        page_id=page['page_id'], next_cursor=page['next_cursor'], budget=budget,
+                        reason='oversize_page' if page['oversize'] else 'cumulative_metadata_budget',
+                        delivered_pages=delivered, unreturned_pages=[p['page_id'] for p in pages if p['page_id'] not in delivered])
+        if page['page_id'] not in delivered:
+            delivered.append(page['page_id'])
+            _write(root / 'progress.json', state)
+        return dict(page, preflight_hash=checksum, budget=budget, body_reads=0,
+                    delivered_pages=delivered, partial=frozen['overview']['budget']['status'] != 'fit',
+                    unreturned_pages=[p['page_id'] for p in pages if p['page_id'] not in delivered])
+
+
+def acknowledge_page(preflight_dir, receipt):
+    root = Path(preflight_dir)
+    with lock_file(root / '.lock'):
+        frozen, checksum = _load(root)
+        _fresh(frozen)
+        receipt = obj(receipt, 'acknowledgement')
+        state = _progress(root, checksum)
+        page_id = string(receipt.get('page_id'), 'page_id')
+        string(receipt.get('instruction_ref'), 'acknowledgement reference')
+        check(type(receipt.get('processed')) is bool, 'processed must be boolean')
+        check(receipt.get('preflight_hash') == checksum and page_id in state['delivered'],
+              'Acknowledgement has no matching delivered page')
+        state['acknowledgements'][page_id] = receipt
+        _write(root / 'progress.json', state)
+    return preflight_status(root)
+
+
+
+TIERS = ('conservative', 'recommended', 'sufficient')
+
+
+def _index(frozen):
+    discovery = frozen['discovery']
+    return {item['item_id']: item for key in ('unit_entries', 'materials') for item in discovery[key]}
+
+
+def _item_option(row, index):
+    row = obj(row, 'read item')
+    item_id = string(row.get('item_id'), 'item_id')
+    check(item_id in index, f'Unknown item or version: {item_id}')
+    option = obj(row.get('read_option'), 'read_option')
+    mode = option.get('mode')
+    check(mode in ('text', 'image', 'page_images', 'transcript', 'sampled_frames', 'delegate_summary'),
+          'Unknown read mode')
+    span = normalize_range(option.get('range'))
+    check(span['kind'] in {
+        'text': ('full', 'lines', 'pages', 'section'), 'image': ('full',), 'page_images': ('pages',),
+        'transcript': ('full',), 'sampled_frames': ('frames',), 'delegate_summary': ('full', 'lines', 'pages', 'section'),
+    }[mode], 'Range does not match read mode')
+    item = index[item_id]
+    if 'unit_id' in item:
+        check(mode in ('text', 'delegate_summary') and span['kind'] in ('full', 'lines', 'section'),
+              'Formal unit needs a text range')
+    return dict(item_id=item_id, read_option=dict(option, range=span))
+
+
+def _option_key(read):
+    return read['item_id'], encode({k: v for k, v in read['read_option'].items() if k != 'range'})
+
+
+def _merged(rows):
+    grouped = {}
+    for row in rows:
+        grouped.setdefault(_option_key(row), []).append(row)
+    result = []
+    for group in grouped.values():
+        full = next((row for row in group if row['read_option']['range']['kind'] == 'full'), None)
+        if full:
+            result.append(full)
+            continue
+        coordinates = {}
+        for row in group:
+            span = row['read_option']['range']
+            if span['kind'] == 'section':
+                if row not in result:
+                    result.append(row)
+            else:
+                coordinates.setdefault(span['kind'], []).append((span['start'], span['end']))
+        for kind, ranges in coordinates.items():
+            merged = []
+            for first, last in sorted(ranges):
+                if merged and first <= merged[-1][1] + 1:
+                    merged[-1][1] = max(last, merged[-1][1])
+                else:
+                    merged.append([first, last])
+            for first, last in merged:
+                option = dict(group[0]['read_option'], range={'kind': kind, 'start': first, 'end': last})
+                result.append(dict(item_id=group[0]['item_id'], read_option=option))
+    return result
+
+
+def _covers(candidate, row):
+    if _option_key(candidate) != _option_key(row):
+        return False
+    outer, inner = (r['read_option']['range'] for r in (candidate, row))
+    return (outer['kind'] == 'full' or outer == inner or
+            outer['kind'] == inner['kind'] and outer['kind'] in ('lines', 'pages', 'frames') and
+            outer['start'] <= inner['start'] <= inner['end'] <= outer['end'])
+
+
+def _versioned_path(item):
+    from store import file_digest
+    source = Path(item['source_path'])
+    expected = item.get('sha256')
+    if not expected or not source.is_file() or item.get('archive_managed') and source.resolve() != source:
+        raise Conflict('Source version or local file unavailable: ' + item['item_id'])
+    if file_digest(source) != expected:
+        raise Conflict('Source bytes changed: ' + item['item_id'])
+    return source
+
+
+def _resolve_section(read, index):
+    from readers import extract_text
+    option = read['read_option']
+    if option['range']['kind'] != 'section':
+        return read
+    item = index[read['item_id']]
+    source = _versioned_path(item)
+    result = extract_text(source, dict(option, mode='text'))
+    if result['status'] != 'ok' or result['source_sha256'] != item['sha256']:
+        raise Conflict('Section scope unresolved: ' + item['item_id'])
+    return dict(read, read_option=dict(option, range=result['actual_range']))
+
+
+def _partial_approval(value, checksum, missing):
+    if value is None:
+        return False
+    value = obj(value, 'partial acceptance')
+    string(value.get('instruction_ref'), 'partial acceptance reference')
+    string(value.get('user_text'), 'partial acceptance original text')
+    check(value.get('preflight_hash') == checksum and value.get('unprocessed_pages') == missing,
+          'Partial approval must bind current omissions and preflight hash')
+    return True
+
+
+def _processed(frozen, progress, checksum, partial):
+    done = {page for page, receipt in progress['acknowledgements'].items() if receipt['processed']}
+    missing = [p['page_id'] for p in frozen['pages'] if p['page_id'] not in done]
+    budget_unresolved = frozen['overview']['budget']['status'] != 'fit'
+    if (missing or budget_unresolved) and not _partial_approval(partial, checksum, missing):
+        raise Conflict('Candidate processing is incomplete or exceeds the budget; explicit partial scope required')
+    return done, missing, bool(missing or budget_unresolved)
+
+
+def _visible(frozen, done):
+    return {item['item_id'] for page in frozen['pages'] if page['page_id'] in done
+            for field in ('unit_entries', 'materials') for item in page[field]}
+
+
+def save_tiers(preflight_dir, tiers):
+    root = Path(preflight_dir)
+    with lock_file(root / '.lock'):
+        return _save_tiers(root, obj(tiers, 'tier proposal'))
+
+
+def _save_tiers(root, proposal):
+    frozen, checksum = _load(root)
+    _fresh(frozen)
+    check(proposal.get('preflight_hash') == checksum, 'Tier proposal belongs to another preflight')
+    done, omitted, partial = _processed(frozen, _progress(root, checksum), checksum, proposal.get('partial_acceptance'))
+    visible = _visible(frozen, done)
+    index = _index(frozen)
+    entries = set(frozen['discovery']['entry_ids'])
+    check(entries, 'A versioned entry unit is required')
+    tiers = obj(proposal.get('tiers'), 'tiers')
+    check(set(tiers) == set(TIERS), 'Exactly three named tiers are required')
+    normalized, previous = {}, []
+    request = frozen['request']
+    metadata_costs = _delivered_costs(frozen, _progress(root, checksum))
+    observation = _same_context(request['context'], request)
+    for name in TIERS:
+        tier = obj(tiers[name], 'tier')
+        units = [_item_option(row, index) for row in array(tier.get('unit_reads'), 'unit_reads')]
+        unit_ids = {row['item_id'] for row in units}
+        check(entries <= unit_ids and all('unit_id' in index[item] for item in unit_ids),
+              'Each tier must include the registered entry unit and unit reads')
+        attached = {(index[key]['project_id'], mid) for key in unit_ids for mid in index[key]['material_ids']}
+        required = {key for key, item in index.items() if 'registrations' in item and
+                    any((r['project_id'], r['material_id']) in attached for r in item['registrations'])}
+        cards, reads, skipped = set(), list(units), set()
+        for row in array(tier.get('material_entries'), 'material_entries'):
+            row = obj(row, 'material entry')
+            item_id = string(row.get('item_id'), 'material item_id')
+            check(item_id in index and 'registrations' in index[item_id], 'Unknown material version')
+            string(row.get('reason'), 'material read or skip reason')
+            cards.add(item_id)
+            choice = row.get('decision')
+            if choice == 'skip':
+                check(item_id not in skipped and row.get('read_option') is None, 'Invalid skipped material')
+                skipped.add(item_id)
+            else:
+                check(choice == 'read', 'Material decision must be read or skip')
+                reads.append(_item_option(row, index))
+        check(required <= cards and (unit_ids | cards) <= visible, 'Tier omits attached materials or uses unseen metadata')
+        check(not skipped.intersection(row['item_id'] for row in reads), 'Material cannot be both read and skipped')
+        reads = _merged([_resolve_section(row, index) for row in reads])
+        check(all(any(_covers(current, old) for current in reads) for old in previous), 'Tier ranges are not nested')
+        previous = reads
+        costs = _selection_costs(reads, index, request, strict=False)
+        report = assess_budget(metadata_costs + costs, observation, request['reserve_tokens'])
+        normalized[name] = dict(tier, resolved_items=reads, budget=report)
+    result = dict(schema_version='tiers-1', status='ready', preflight_hash=checksum, tiers=normalized,
+                  host_thread=frozen['request']['host_thread'], partial=partial, unprocessed_pages=omitted,
+                  partial_acceptance=proposal.get('partial_acceptance'))
+    result['tiers_hash'] = digest(encode(result))
+    _write(root / 'tiers.json', result)
+    return result
+
+
+def _subtract(read, remove, index):
+    if _option_key(read) != _option_key(remove):
+        return [read]
+    left, right = (row['read_option']['range'] for row in (read, remove))
+    if right['kind'] == 'full':
+        return []
+    if left['kind'] == 'full':
+        from readers import extract_text
+        if right['kind'] not in ('lines', 'pages') or read['read_option']['mode'] != 'text':
+            raise Conflict('Partial removal needs a bounded readable source range')
+        item = index[read['item_id']]
+        found = extract_text(_versioned_path(item), read['read_option'])
+        if found['status'] != 'ok' or found['source_sha256'] != item['sha256']:
+            raise Conflict('Cannot resolve extent for partial removal')
+        length = found.get('page_count') if right['kind'] == 'pages' else len(found['text'].splitlines())
+        if not length or right['end'] > length or ('page_count' in found) != (right['kind'] == 'pages'):
+            raise Conflict('Removal coordinates do not match the full read extent')
+        left = {'kind': right['kind'], 'start': 1, 'end': length}
+    if left['kind'] != right['kind']:
+        raise Conflict('Removal uses incompatible range coordinates')
+    if left['end'] < right['start'] or right['end'] < left['start']:
+        return [read]
+    remaining = [(left['start'], min(left['end'], right['start'] - 1)),
+                 (max(left['start'], right['end'] + 1), left['end'])]
+    return [dict(read, read_option=dict(read['read_option'], range={'kind': left['kind'], 'start': a, 'end': b}))
+            for a, b in remaining if a <= b]
+
+
+def _reading_estimate(read, item, request):
+    from readers import extract_text, inspect_media, inspect_subtitle
+    from budget import estimate_media, estimate_text
+    option, profile, mode = read['read_option'], request['profile'], read['read_option']['mode']
+    source = _versioned_path(item)
+    sha = item['sha256']
+    if mode == 'text':
+        found = extract_text(source, option)
+        if found['status'] != 'ok' or found['source_sha256'] != sha:
+            raise Conflict('Cannot locate exact reading scope: ' + item['item_id'] + ': ' + found.get('reason', 'source changed'))
+        # A caller may supply a verified offline counter through budget.estimate_text.
+        # The JSON workflow never fetches tokenizer data.
+        result = estimate_text(found['text'], None, dict(profile, read_option=option, source_sha256=sha))
+        if result['kind'] == 'unknown' and profile.get('text_byte_bound_basis'):
+            result = estimate(profile, option, sha, (0, len(found['text'].encode('utf-8'))), 'UTF-8 byte upper bound')
+            result['assumptions'] = [profile['text_byte_bound_basis']]
+        return result
+    if mode in ('image', 'sampled_frames', 'transcript'):
+        media = inspect_media(source)
+        if media.get('source_sha256') != sha:
+            raise Conflict('Media unavailable or changed: ' + item['item_id'])
+        if mode == 'transcript' and type(stream := option.get('subtitle_stream')) is int and stream in media.get('subtitle_streams', []):
+            subtitle = inspect_subtitle(source, stream)
+            if subtitle.get('source_sha256') == sha:
+                media.update(subtitle)
+        return estimate_media(media, option, profile)
+    return estimate(profile, option, sha, reason='This read mode needs a separately verified cost adapter')
+
+
+def _selection_costs(rows, index, request, *, strict):
+    costs = []
+    for n, row in enumerate(rows):
+        item = index[row['item_id']]
+        try:
+            cost = _reading_estimate(row, item, request)
+        except Conflict as exc:
+            if strict:
+                raise
+            cost = estimate(request['profile'], row['read_option'], item.get('sha256'), reason=str(exc))
+        costs += [dict(cost, item_id=f'{row["item_id"]}:{n}'), _wrapper(request, f'wrapper:{n}')]
+    return costs
+
+
+def _delivered_costs(frozen, progress):
+    request = frozen['request']
+    costs = [_metadata_estimate(frozen['overview'], request, 'overview'), _wrapper(request, 'overview_wrapper')]
+    for page in frozen['pages']:
+        if page['page_id'] in progress['delivered']:
+            costs += [_page_cost(page, request), _wrapper(request, page['page_id'] + ':wrapper')]
+    return costs
+
+
+def select_scope(preflight_dir, selection, context):
+    root = Path(preflight_dir)
+    with lock_file(root / '.lock'):
+        return _select_scope(root, obj(selection, 'selection'), obj(context, 'context'))
+
+
+def _select_scope(root, selection, context):
+    frozen, checksum = _load(root)
+    _fresh(frozen)
+    tiers = _json(root / 'tiers.json')
+    binding = {k: v for k, v in tiers.items() if k != 'tiers_hash'}
+    if (tiers['tiers_hash'] != digest(encode(binding)) or selection.get('preflight_hash') != checksum or
+            tiers.get('preflight_hash') != checksum or selection.get('tiers_hash') != tiers['tiers_hash']):
+        raise Conflict('Selection or proposal version changed')
+    request = frozen['request']
+    instruction = string(selection.get('instruction_ref'), 'user selection reference')
+    user_text = string(selection.get('user_text'), 'user selection original text')
+    if selection.get('intent', request['intent']) != request['intent']:
+        raise Conflict('Intent changed; create a new preflight')
+    tier = selection.get('tier')
+    check(tier in TIERS, 'Select a known tier')
+    done, omitted, partial = _processed(frozen, _progress(root, checksum), checksum,
+                                         tiers.get('partial_acceptance'))
+    if omitted != tiers['unprocessed_pages'] or partial != tiers['partial']:
+        raise Conflict('Candidate scope changed; rebuild tier proposal')
+    rows = tiers['tiers'][tier]['resolved_items']
+    index = _index(frozen)
+    add = array(selection.get('add', []), 'add')
+    remove = array(selection.get('remove', []), 'remove')
+    normalized_add = [_resolve_section(_item_option(row, index), index) for row in add]
+    check(all(row['item_id'] in _visible(frozen, done) for row in normalized_add), 'Explicit addition needs exposed metadata')
+    for cut in remove:
+        cut = obj(cut, 'remove item')
+        if cut.get('item_id') not in {row['item_id'] for row in rows}:
+            raise Conflict('Removal does not identify a current selection')
+        if cut.get('item_id') in frozen['discovery']['entry_ids']:
+            raise Conflict('Entry change requires a new preflight with the new entry')
+        if cut.get('read_option') is None:
+            rows = [row for row in rows if row['item_id'] != cut['item_id']]
+        else:
+            target = _resolve_section(_item_option(cut, index), index)
+            updated = [part for row in rows for part in _subtract(row, target, index)]
+            if updated == rows:
+                raise Conflict('Removal coordinates do not intersect a selected range')
+            rows = updated
+    rows = _merged(rows + normalized_add)
+    try:
+        costs = _selection_costs(rows, index, request, strict=True)
+    except Conflict as exc:
+        return dict(schema_version='selection-1', status='needs_decision', reason=str(exc), preflight_hash=checksum,
+                    host_thread=request['host_thread'], resolved_items=rows, partial=partial,
+                    unprocessed_pages=omitted, content_reads=0)
+    _fresh(frozen)
+    progress = _progress(root, checksum)
+    observation = _same_context(context, request)
+    # A fresh observation can already include model processing. Charge every delivered page
+    # as a conservative upper bound when overlap with measured use is unknown.
+    costs += _delivered_costs(frozen, progress)
+    budget = assess_budget(costs, observation, request['reserve_tokens'])
+    result = dict(schema_version='selection-1', status='planned' if budget['status'] == 'fit' else 'needs_decision',
+                  selection_id=uuid4().hex, preflight_hash=checksum, tiers_hash=tiers['tiers_hash'],
+                  host_thread=request['host_thread'], host_project=request['host_project'], intent=request['intent'],
+                  tier=tier, add=add, remove=remove, instruction_ref=instruction, user_text=user_text,
+                  resolved_items=rows, selected_ids=sorted({row['item_id'] for row in rows}),
+                  versions={row['item_id']: index[row['item_id']].get('sha256') for row in rows},
+                  costs=costs, budget=budget, partial=partial, unprocessed_pages=omitted, content_reads=0)
+    if selection.get('risk_acceptance') is not None:
+        acceptance = obj(selection['risk_acceptance'], 'risk acceptance')
+        string(acceptance.get('instruction_ref'), 'risk source')
+        string(acceptance.get('user_text'), 'risk original text')
+        check(budget['status'] == 'unknown' and acceptance.get('unknown_items') == budget['unknown_items']
+              and acceptance.get('preflight_hash') == checksum, 'Risk acceptance must bind the actual unknown items')
+        result['risk_acceptance'] = acceptance
+        result['status'] = 'planned_with_unknown_risk'
+    result['selection_hash'] = digest(encode(result))
+    _write(root / f'{result["selection_id"]}.selection.json', result)
+    return result
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError(message)
+
+
+def main(argv=None):
+    try:
+        parser = Parser()
+        parser.add_argument('--project', required=True)
+        parser.add_argument('--thread', required=True)
+        sub = parser.add_subparsers(dest='action', required=True, parser_class=Parser)
+        discover = sub.add_parser('discover')
+        discover.add_argument('--request-file', required=True)
+        discover.add_argument('--output', required=True)
+        for action, args in (
+            ('page', ('cursor',)), ('ack-page', ('receipt-file',)), ('status', ()),
+            ('tiers', ('tiers-file',)), ('select', ('selection-file', 'context-file')),
+        ):
+            command = sub.add_parser(action)
+            command.add_argument('--preflight', required=True)
+            for key in args:
+                command.add_argument('--' + key, required=key != 'cursor')
+        args = parser.parse_args(argv)
+        store = Store(args.project, args.thread)
+        if args.action == 'discover':
+            request = _json(args.request_file)
+        else:
+            frozen, _ = _load(args.preflight)
+            request = frozen['request']
+        if Path(request.get('host_project', '')).resolve() != store.project or request.get('host_thread') != store.thread:
+            raise Conflict('Preflight belongs to another host project or thread')
+        if args.action == 'discover':
+            result = create_preflight(request, args.output)
+        elif args.action == 'page':
+            result = read_metadata_page(args.preflight, args.cursor)
+        elif args.action == 'ack-page':
+            result = acknowledge_page(args.preflight, _json(args.receipt_file))
+        elif args.action == 'status':
+            result = preflight_status(args.preflight)
+        elif args.action == 'tiers':
+            result = save_tiers(args.preflight, _json(args.tiers_file))
+        else:
+            result = select_scope(args.preflight, _json(args.selection_file), _json(args.context_file))
+        print(encode(dict(result, ok=True)).decode('utf-8'), end='')
+        return 0
+    except (Conflict, StoreError, OSError, ValueError, TypeError, KeyError, UnicodeError) as exc:
+        code = exc.code if isinstance(exc, StoreError) else 3 if isinstance(exc, Conflict) else 4 if isinstance(exc, OSError) else 2
+        print(encode(dict(schema_version='inheritance-error-1', status='error', ok=False, error=str(exc))).decode('utf-8'), end='')
+        return code
+
+
+if __name__ == '__main__':
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.exit(main())

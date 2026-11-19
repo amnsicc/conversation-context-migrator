@@ -284,3 +284,157 @@ def render_directories(catalog, key):
         chat.append('- 发布后新增继承 ' + '、'.join(selected['pending_since_publication']))
     return {selected['directory_path']: ('\n'.join(chat) + '\n').encode('utf-8'),
             '项目目录.md': ('\n'.join(project) + '\n').encode('utf-8')}
+
+
+def _assert_catalog_readable(project):
+    """Check transaction control files and target names without opening formal bodies."""
+    archive = project / '上下文维护'
+    if not archive.is_dir():
+        return
+    from store import Store
+    for folder in archive.iterdir():
+        if not folder.is_dir() or folder.name.startswith('.'):
+            continue
+        distill = folder / '.候选'
+        inherit = folder / '.继承/transactions'
+        refs = set()
+        for tree, kind, layout in ((distill, 'distill', '*/.发布快照'), (inherit, 'inherit', '*')):
+            for name in ('journal.json', 'started.json'):
+                for path in tree.glob(f'{layout}/{name}'):
+                    refs.add((kind, path.parent.parent.name if kind == 'distill' else path.parent.name))
+        formal = list((folder / '蒸馏单元').glob('蒸馏-*.md'))
+        formal += list((folder / '.继承/events').glob('e-*.json'))
+        legacy = folder / '.状态/journal.json'
+        if not refs and not formal and not legacy.exists():
+            continue
+        store = Store(str(project), folder.name)
+        if legacy.exists():
+            from store import read_json
+            journal = read_json(store.safe(legacy))
+            store.validate_journal(journal)
+            check(journal['status'] != 'pending', f'Pending legacy transaction: {folder.name}')
+        owners = set()
+        for kind, ref in sorted(refs):
+            journal = store.read_fusion_journal(kind, ref)
+            check(journal['status'] != 'pending', f'Pending {kind} transaction: {ref}')
+            store.check_fusion_receipt(journal, journal['status'])
+            if journal['status'] == 'committed':
+                owners.add(journal['operations'][0]['target'])
+        for path in formal:
+            store.safe(path)
+            check(path.relative_to(archive).as_posix() in owners, f'Unowned formal file: {path}')
+
+
+def catalog_snapshot(project):
+    from hashlib import sha256
+    import json
+
+    project = Path(project).resolve()
+    _assert_catalog_readable(project)
+    archive = project / '上下文维护'
+    path = archive / '.状态/catalog.json'
+    check(path.resolve() == path and path.is_file(), f'Unavailable registered catalog: {path}')
+    data = path.read_bytes()
+    value = validate_catalog(json.loads(data))
+    check(path_key(str(Path(value['project_root']).resolve())) == path_key(str(project)),
+          'Catalog project root mismatch')
+    sha = sha256(data).hexdigest()
+    baseline = archive / '.状态/project-baseline.json'
+    if baseline.exists():
+        check(baseline.resolve() == baseline, 'Untrusted project baseline path')
+        record = obj(json.loads(baseline.read_bytes()), 'project baseline')
+        check(record.get('catalog_sha256') == sha and record.get('revision') == value['revision'],
+              f'Catalog baseline mismatch: {project}')
+    _assert_catalog_readable(project)
+    check(sha256(path.read_bytes()).hexdigest() == sha, 'Catalog changed during discovery')
+    return value, dict(project_id=value['project_id'], root=str(project), catalog_path=str(path),
+                       revision=value['revision'], sha256=sha, baseline_present=baseline.exists())
+
+
+def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
+    from collections import deque
+    from store import StoreError
+
+    entry = Path(entry)
+    check(entry.is_absolute(), 'Entry must be absolute')
+    entry = entry.resolve()
+    archive = next((p for p in entry.parents if p.name == '上下文维护'), None)
+    root = archive.parent if archive else entry
+    queue = deque([(root, None, True)] + [(Path(p), None, False) for p in project_roots])
+    by_root, projects, versions, warnings, assertions = {}, {}, [], [], []
+    while queue:
+        project, expected, required = queue.popleft()
+        check(project.is_absolute(), 'Project roots must be absolute')
+        project = project.resolve()
+        key = path_key(str(project))
+        if expected is not None:
+            assertions.append((key, expected))
+        if key in by_root:
+            continue
+        by_root[key] = None
+        try:
+            value, version = catalog_snapshot(project)
+        except (OSError, ValueError, StoreError, KeyError, TypeError) as exc:
+            if required:
+                raise ValueError(f'Entry catalog unavailable: {exc}') from exc
+            warnings.append({'kind': 'unavailable_project', 'root': str(project), 'reason': str(exc)})
+            continue
+        pid = value['project_id']
+        check(pid not in projects, f'Project ID has conflicting roots: {pid}')
+        by_root[key] = pid
+        projects[pid] = value
+        versions.append(version)
+        if not version['baseline_present']:
+            warnings.append({'kind': 'unverified_project_baseline', 'project_id': pid})
+        linked = {e['source_chat_key'].partition(':')[0] for e in value['edges']}
+        queue.extend((Path(ref['root']), ref['project_id'], False)
+                     for ref in value['known_projects'] if ref['project_id'] in linked)
+    for key, expected in assertions:
+        check(by_root[key] in (None, expected), f'Registered project identity mismatch: {expected}')
+
+    chats, units, materials, edges = [], [], {}, []
+    for version in versions:
+        pid, project = version['project_id'], Path(version['root'])
+        value = projects[pid]
+        chats.extend(value['chats'])
+        for chat in value['chats']:
+            for unit in ([chat['handover']] if chat['handover'] else []) + chat['distill_units']:
+                location = project / '上下文维护' / unit['path']
+                available = location.is_file() and location.resolve() == location
+                units.append(dict(unit, item_id=pid + ':' + unit['unit_id'], project_id=pid,
+                                  chat_key=chat['chat_key'], material_ids=chat['material_ids'],
+                                  source_path=str(location), available=available, archive_managed=True))
+                if not available:
+                    warnings.append({'kind': 'unavailable_unit', 'project_id': pid, 'unit_id': unit['unit_id']})
+        for material in value['materials']:
+            key = (material['material_id'], material['version_id'])
+            location = (project / '上下文维护' / material['saved_path']
+                        if material['saved_path'] else Path(material['source_path']))
+            record = materials.get(key)
+            fields = {k: v for k, v in material.items() if k != 'saved_path'}
+            if record is None:
+                materials[key] = dict(fields, item_id='material:' + ':'.join(key), registrations=[],
+                                      source_path=str(location), available=location.is_file())
+                record = materials[key]
+            elif record['sha256'] != material['sha256']:
+                raise ValueError(f'Material version identity conflict: {key}')
+            available = location.is_file() and (not material['saved_path'] or location.resolve() == location)
+            record['registrations'].append(dict(material, project_id=pid, read_path=str(location), available=available))
+            if len(record['registrations']) == 1 or not record['available'] and available:
+                record.update(source_path=str(location), available=available, archive_managed=bool(material['saved_path']))
+        for edge in value['edges']:
+            receiver = edge['receiver_chat_key'].partition(':')[2]
+            locations = [str(project / '上下文维护' / receiver / '.继承/events' / event_filename(event))
+                         for event in edge['event_refs']]
+            edges.append(dict(edge, event_locations=locations))
+    keys = {c['chat_key'] for c in chats}
+    for edge in edges:
+        if edge['source_chat_key'] not in keys:
+            warnings.append({'kind': 'unresolved_relationship', **edge})
+    entry_ids = [unit['item_id'] for unit in units if path_key(unit['source_path']) == path_key(str(entry))]
+    if archive:
+        check(entry_ids, 'Entry is not a registered formal unit')
+    return dict(schema_version='discovery-1', status='scanned', projects=versions, source_versions=versions,
+                project_count=len(versions), chats=chats, chat_keys=sorted(keys), unit_entries=units,
+                materials=list(materials.values()), edges=edges, warnings=warnings, body_reads=0,
+                entry_ids=entry_ids, coverage_limit='Reverse discovery is limited to scanned registered roots')
