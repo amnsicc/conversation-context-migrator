@@ -147,3 +147,21 @@ class TestDiscovery(unittest.TestCase):
         self.assertEqual(compact['reason'], 'overview_budget')
         self.assertLessEqual(len(encode(dict(compact, ok=True))), 850)
         self.assertGreater(compact['unreturned_page_count'], 0)
+
+    def test_refused_page_cost_is_charged_to_next_page(self):
+        a, path, unit = self.entries[0]
+        a['chats'][0]['summary'] = 'SYNTHETIC oversize 摘要' * 200
+        path.write_bytes(encode(a))
+        q = request(self.projects[1], unit, page_max_bytes=1900)
+        q['profile']['wrapper_estimate'] = {'lower': 0, 'upper': 0, 'basis': 'SYNTHETIC external wrapper'}
+        report = create_preflight(q, self.output)
+        refused = read_metadata_page(self.output, report['oversized_pages'][0])
+        self.assertEqual(refused['reason'], 'oversize_page')
+        following = read_metadata_page(self.output, refused['next_cursor'])
+        self.assertEqual(following['status'], 'delivered_metadata')
+        total = sum(len(encode(dict(response, ok=True))) for response in (report, refused, following))
+        self.assertGreaterEqual(following['budget']['added_upper'], total)
+        q['context']['window_tokens'] = q['context']['used_tokens'] + q['reserve_tokens'] + 200
+        tiny = create_preflight(q, self.root / 'tiny')
+        self.assertEqual(tiny['status'], 'preflight_budget_exceeded')
+        self.assertLessEqual(len(encode(dict(tiny, ok=True))), 200)

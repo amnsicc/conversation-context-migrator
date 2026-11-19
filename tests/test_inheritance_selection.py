@@ -155,3 +155,9 @@ class TestSelection(unittest.TestCase):
         changed = dict(option, read_option=dict(option['read_option'], range=dict(kind='lines', start=2, end=3)))
         with self.assertRaisesRegex(ValueError, 'selected scope'):
             self.select(tiers, add=[changed], risk_acceptance=approval)
+
+    def test_bad_explicit_add_cannot_hide_under_existing_full_read(self):
+        tiers = self.save()
+        result = self.select(tiers, add=[read('p1:unit-p1', 'lines', start=99, end=100)])
+        self.assertEqual(result['status'], 'needs_decision')
+        self.assertIn('Cannot locate exact reading scope', result['reason'])
