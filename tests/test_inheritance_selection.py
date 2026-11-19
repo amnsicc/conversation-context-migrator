@@ -80,3 +80,22 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(result['status'], 'needs_decision')
         self.assertIn('Source bytes changed', result['reason'])
 
+
+    def test_insufficient_current_budget_or_wrong_thread_cannot_plan(self):
+        tiers = self.save()
+        for context, expected in (
+            (dict(self.q['context'], window_tokens=1), 'over_budget'),
+            (dict(self.q['context'], thread_id=A), 'unknown'),
+        ):
+            chosen = select_scope(self.output, dict(preflight_hash=self.handle['preflight_hash'],
+                tiers_hash=tiers['tiers_hash'], tier='recommended', user_text='SYNTHETIC approved',
+                instruction_ref='SYNTHETIC:choice'), context)
+            self.assertEqual(chosen['status'], 'needs_decision')
+            self.assertEqual(chosen['budget']['status'], expected)
+
+    def test_unprocessed_candidate_scope_requires_explicit_binding(self):
+        page = read_metadata_page(self.output, None)
+        acknowledge_page(self.output, dict(preflight_hash=self.handle['preflight_hash'], page_id=page['page_id'],
+                                          instruction_ref='SYNTHETIC:received only', processed=False))
+        with self.assertRaisesRegex(Conflict, 'partial scope required'):
+            self.save()

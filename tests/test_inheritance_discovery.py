@@ -93,4 +93,3 @@ class TestDiscovery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'transaction'):
             create_preflight(request(self.projects[1], unit), self.output)
         self.assertFalse(self.output.exists())
-

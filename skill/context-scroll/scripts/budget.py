@@ -190,4 +190,3 @@ def observe_context(archive_home, expected_thread, profile):
     age = age_seconds(count['observed_at'])
     freshness = 'fresh' if age is not None and 0 <= age <= ttl else 'stale'
     return dict(result, **count, observed_ref=count_ref, freshness=freshness)
-

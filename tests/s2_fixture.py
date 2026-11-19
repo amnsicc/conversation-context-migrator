@@ -65,4 +65,3 @@ def request(project, unit, **kwargs):
 
 def read(key, kind='full', **coords):
     return dict(item_id=key, read_option=dict(mode='text', range=dict(kind=kind, **coords)))
-
