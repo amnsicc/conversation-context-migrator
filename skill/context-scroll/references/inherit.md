@@ -5,7 +5,10 @@
 - `discover --request-file <JSON> --output <新目录>` 冻结登记目录元数据。指定入口是已登记单元的绝对路径，
   `project_roots` 补充允许扫描的反向和独立项目。缺失、版本冲突和未完成事务都报告在该范围内。
 - `page --preflight <目录> [--cursor <游标>]` 返回固定页。单卡超限保持未交付，
-  预算以累计页面检验。`ack-page --preflight <目录> --receipt-file <JSON>`
+  预算累计完整响应和重发。同页重发会新增实际交付记录。未知预算下，
+  `page --approval-file <JSON>` 只接受绑定返回的 preflight_hash、page_id、
+  delivery_label、unknown_items 及用户原话和定位的批准。
+  `ack-page --preflight <目录> --receipt-file <JSON>`
   接收 `page_id`、`preflight_hash`、`instruction_ref` 和布尔 `processed`。
   为收到并声明处理的页保留两类状态。程序测试的 ack 标记 SYNTHETIC。
 - `status --preflight <目录>` 返回已扫描、已交付、调用方声明处理和未交付范围。

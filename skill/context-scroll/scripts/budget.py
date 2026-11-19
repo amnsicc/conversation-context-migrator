@@ -24,6 +24,18 @@ def estimate_text(text, counter, profile):
     if counter is None or profile.get('tokenizer_verified') is not True or not all(
             isinstance(profile.get(k), str) and profile[k].strip() for k in ('target_model', 'tokenizer_id')):
         return result
+    import re
+    from readers import normalize_range
+    source_hash = profile.get('source_sha256')
+    option = profile.get('read_option')
+    if not isinstance(source_hash, str) or not re.fullmatch(r'[a-f0-9]{64}', source_hash):
+        return dict(result, reason='Exact counts need a bound source SHA256')
+    try:
+        if not isinstance(option, dict) or option.get('mode') not in ('text', 'transcript', 'metadata'):
+            raise ValueError('Not a text mode')
+        normalize_range(option.get('range'))
+    except ValueError:
+        return dict(result, reason='Exact counts need a bound reading mode and range')
     value = counter(text)
     if not _count(value):
         raise ValueError('Counter must return a nonnegative integer')

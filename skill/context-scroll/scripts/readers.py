@@ -83,11 +83,14 @@ def _docx(data):
     body = root.find(namespace + 'body')
     if body is None:
         raise Unsupported('Missing DOCX body')
-    return '\n'.join(''.join(t.text or '' for t in paragraph.iter(namespace + 't'))
+    separators = {'tab': '\t', 'br': '\n', 'cr': '\n'}
+    return '\n'.join(''.join(node.text or '' if node.tag == namespace + 't'
+                              else separators.get(node.tag.removeprefix(namespace), '')
+                              for node in paragraph.iter())
                      for paragraph in body.iter(namespace + 'p'))
 
 
-def _pdf(data, span):
+def _pdf_reader(data):
     try:
         from pypdf import PdfReader
         from pypdf.errors import PyPdfError
@@ -97,6 +100,24 @@ def _pdf(data, span):
         reader = PdfReader(io.BytesIO(data), strict=True)
         if reader.is_encrypted:
             raise Unsupported('Encrypted PDF is unsupported')
+        return reader
+    except PyPdfError as exc:
+        raise Unsupported('PDF cannot be parsed: ' + str(exc)) from exc
+
+
+def inspect_pdf(source):
+    try:
+        data = Path(source).read_bytes()
+        reader = _pdf_reader(data)
+        return dict(status='ok', source_sha256=hashlib.sha256(data).hexdigest(), page_count=len(reader.pages))
+    except (ValueError, OSError, RuntimeError) as exc:
+        return dict(status='unavailable', reason=str(exc))
+
+
+def _pdf(data, span):
+    reader = _pdf_reader(data)
+    from pypdf.errors import PyPdfError
+    try:
         count = len(reader.pages)
         if not count or span['kind'] not in ('full', 'pages') or span.get('end', 0) > count:
             raise Unsupported('PDF text coordinates must be full or valid page ranges')

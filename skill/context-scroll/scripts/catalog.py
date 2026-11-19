@@ -426,7 +426,12 @@ def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
             receiver = edge['receiver_chat_key'].partition(':')[2]
             locations = [str(project / '上下文维护' / receiver / '.继承/events' / event_filename(event))
                          for event in edge['event_refs']]
-            edges.append(dict(edge, event_locations=locations))
+            missing = [event for event, location in zip(edge['event_refs'], locations)
+                       if not Path(location).is_file() or Path(location).resolve() != Path(location)]
+            edges.append(dict(edge, event_locations=locations, missing_event_refs=missing))
+            if missing:
+                warnings.append({'kind': 'missing_event', 'project_id': pid,
+                                 'receiver_chat_key': edge['receiver_chat_key'], 'event_refs': missing})
     keys = {c['chat_key'] for c in chats}
     for edge in edges:
         if edge['source_chat_key'] not in keys:

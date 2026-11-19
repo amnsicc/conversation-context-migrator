@@ -57,11 +57,14 @@ class TestBudget(unittest.TestCase):
             calls.append(text)
             return {'SYNTHETIC 字': 11}[text]
         profile = dict(target_model='SYNTHETIC', tokenizer_id='literal-synthetic', tokenizer_verified=True,
-                       source_sha256='1' * 64, read_option={'mode': 'text'})
+                       source_sha256='1' * 64, read_option={'mode': 'text', 'range': {'kind': 'full'}})
         result = estimate_text('SYNTHETIC 字', count, profile)
         self.assertEqual((result['kind'], result['upper']), ('exact_text', 11))
         self.assertEqual(result['source_sha256'], '1' * 64)
         self.assertEqual(calls, ['SYNTHETIC 字'])
+        self.assertEqual(estimate_text('SYNTHETIC 字', count, dict(profile, source_sha256=None))['kind'], 'unknown')
+        self.assertEqual(estimate_text('SYNTHETIC 字', count, dict(profile, read_option=None))['kind'], 'unknown')
+        self.assertEqual(len(calls), 1)
         with self.assertRaises(ValueError):
             assess_budget([], {'freshness': 'fresh'}, True)
         self.assertEqual(assess_budget([{'lower': 1, 'upper': None}],

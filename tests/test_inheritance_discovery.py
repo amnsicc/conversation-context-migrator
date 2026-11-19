@@ -36,6 +36,8 @@ class TestDiscovery(unittest.TestCase):
         self.assertEqual(result['project_count'], 3)
         self.assertIn(isolated['chat_key'], result['chat_keys'])
         self.assertEqual(len(result['edges']), 3)
+        self.assertTrue(all(edge['missing_event_refs'] == edge['event_refs'] for edge in result['edges']))
+        self.assertEqual(len([w for w in result['warnings'] if w['kind'] == 'missing_event']), 3)
         self.assertEqual(len(result['materials']), 1)
         self.assertEqual(len(result['materials'][0]['registrations']), 2)
         self.assertEqual(result['body_reads'], 0)
@@ -93,3 +95,40 @@ class TestDiscovery(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'transaction'):
             create_preflight(request(self.projects[1], unit), self.output)
         self.assertFalse(self.output.exists())
+
+    def test_complete_response_and_repeat_charge(self):
+        _, _, unit = self.entries[0]
+        q = request(self.projects[1], unit)
+        q['profile']['wrapper_estimate'] = {'lower': 0, 'upper': 0, 'basis': 'SYNTHETIC external wrapper'}
+        overview = create_preflight(q, self.output)
+        page = read_metadata_page(self.output, None)
+        repeat = read_metadata_page(self.output, None)
+        size = lambda response: len(encode(dict(response, ok=True)))
+        self.assertGreaterEqual(page['budget']['added_upper'], size(overview) + size(page))
+        self.assertGreaterEqual(repeat['budget']['added_upper'], size(overview) + size(page) + size(repeat))
+        self.assertGreater(repeat['budget']['added_upper'], page['budget']['added_upper'])
+        q['context']['window_tokens'] = (q['context']['used_tokens'] + q['reserve_tokens']
+                                         + size(overview) + size(page) - 20)
+        tight = self.root / 'tight'
+        create_preflight(q, tight)
+        self.assertEqual(read_metadata_page(tight, None)['status'], 'needs_decision')
+
+    def test_unknown_approval_is_bound_to_one_delivery(self):
+        a, path, unit = self.entries[0]
+        a['chats'].extend(empty_chat('p0', f'00000000-0000-4000-8000-{n:012d}', 'SYNTHETIC')
+                          for n in range(401, 411))
+        path.write_bytes(encode(a))
+        q = request(self.projects[1], unit, page_max_bytes=1800,
+                    partial_acceptance=dict(user_text='SYNTHETIC: first page only', instruction_ref='SYNTHETIC:user'))
+        q['profile'].pop('metadata_byte_bound_basis')
+        create_preflight(q, self.output)
+        decision = read_metadata_page(self.output, None)
+        self.assertEqual(decision['status'], 'needs_decision')
+        approval = {key: decision[key] for key in ('preflight_hash', 'page_id', 'delivery_label')}
+        approval.update(unknown_items=decision['budget']['unknown_items'],
+                        instruction_ref='SYNTHETIC:approve page only', user_text='SYNTHETIC accept first page')
+        first = read_metadata_page(self.output, None, approval=approval)
+        self.assertEqual(first['status'], 'delivered_metadata')
+        self.assertEqual(read_metadata_page(self.output, first['next_cursor'])['status'], 'needs_decision')
+        with self.assertRaisesRegex(ValueError, 'exact page delivery'):
+            read_metadata_page(self.output, None, approval=approval)

@@ -99,3 +99,36 @@ class TestSelection(unittest.TestCase):
                                           instruction_ref='SYNTHETIC:received only', processed=False))
         with self.assertRaisesRegex(Conflict, 'partial scope required'):
             self.save()
+
+    def test_wrong_media_mode_cannot_become_an_unknown_risk_plan(self):
+        tiers = self.save()
+        invalid = dict(item_id='material:M03:v1', read_option=dict(mode='page_images',
+                      range=dict(kind='pages', start=1, end=1)))
+        with self.assertRaisesRegex(ValueError, 'registered PDF'):
+            self.select(tiers, add=[invalid], risk_acceptance={})
+
+    def test_unit_specific_attachment_cannot_be_omitted(self):
+        _, path, unit = put(self.root / 'second', 'p2', A)
+        import json
+        value = json.loads(path.read_bytes())
+        card = material(self.root, 'M09', 'v1', 'SYNTHETIC')
+        card['unit_ids'] = ['unit-p2']
+        value['materials'] = [card]
+        path.write_bytes(encode(value))
+        site = self.root / 'second-preflight'
+        handle = create_preflight(request(self.root, unit), site)
+        cursor = None
+        while True:
+            page = read_metadata_page(site, cursor)
+            acknowledge_page(site, dict(preflight_hash=handle['preflight_hash'], page_id=page['page_id'],
+                                        instruction_ref='SYNTHETIC:ack', processed=True))
+            cursor = page['next_cursor']
+            if cursor is None:
+                break
+        tiers = {name: dict(unit_reads=[read('p2:unit-p2')], material_entries=[])
+                 for name in ('conservative', 'recommended', 'sufficient')}
+        with self.assertRaisesRegex(ValueError, 'omits'):
+            save_tiers(site, dict(preflight_hash=handle['preflight_hash'], tiers=tiers))
+        for tier in tiers.values():
+            tier['material_entries'] = [dict(item_id='material:M09:v1', decision='skip', reason='SYNTHETIC skip')]
+        self.assertEqual(save_tiers(site, dict(preflight_hash=handle['preflight_hash'], tiers=tiers))['status'], 'ready')

@@ -115,9 +115,35 @@ def _pages(discovery, request, ident):
     return pages
 
 
-def _page_cost(page, request):
-    # Measure the outgoing envelope as well as its metadata-only estimate.
-    return _metadata_estimate(page, request, page['page_id'])
+def _response_cost(response, request, label):
+    return _metadata_estimate(dict(response, ok=True), request, label)
+
+
+def _account_response(response, prior, request, context, label):
+    """Measure the entire response, including its own budget and CLI envelope."""
+    wrapper = _wrapper(request, label + ':wrapper')
+    budget = assess_budget(prior + [wrapper], context, request['reserve_tokens'])
+    charged = 0
+    while True:
+        result = dict(response, budget=budget)
+        cost = _response_cost(result, request, label)
+        if cost['upper'] is not None:
+            charged = max(charged, cost['upper'])
+            cost['upper'] = charged
+        updated = assess_budget(prior + [cost, wrapper], context, request['reserve_tokens'])
+        if updated == budget:
+            return result, [cost, wrapper]
+        budget = updated
+
+
+def _page_response(page, checksum, delivered, ids, partial):
+    return dict(page, preflight_hash=checksum, body_reads=0, delivered_pages=delivered, partial=partial,
+                unreturned_pages=[key for key in ids if key not in delivered])
+
+
+def _overview_status(assessment):
+    return {'fit': 'scanned', 'over_budget': 'preflight_budget_exceeded'}.get(
+        assessment['status'], 'needs_decision')
 
 
 def create_preflight(request, output_dir):
@@ -140,15 +166,35 @@ def create_preflight(request, output_dir):
                     first_cursor=pages[0]['cursor'] if pages else None, page_count=len(pages),
                     oversized_pages=[p['page_id'] for p in pages if p['oversize']],
                     coverage_limit=discovery['coverage_limit'], body_reads=0, events_recorded=0)
-    costs = [_metadata_estimate(overview, request, 'overview'), _wrapper(request, 'overview_wrapper')]
-    for page in pages:
-        costs += [_page_cost(page, request), _wrapper(request, page['page_id'] + ':wrapper')]
-    assessment = assess_budget(costs, context, reserve)
-    overview.update(budget=assessment, status='scanned' if assessment['status'] == 'fit' else
-                    'preflight_budget_exceeded' if assessment['status'] == 'over_budget' else 'needs_decision',
-                    delivered_pages=[], unreturned_pages=[p['page_id'] for p in pages],
-                    processed_pages=[], content_reads=0)
-    frozen = dict(request=request, discovery=discovery, overview=overview, pages=pages)
+    ids = [p['page_id'] for p in pages]
+    overview.update(status='preflight_budget_exceeded', delivered_pages=[], unreturned_pages=ids,
+                    processed_pages=[], content_reads=0, preflight_hash='0' * 64)
+    overview_floor = None
+    overview_cost = []
+    while True:
+        projected_costs = overview_cost.copy()
+        for index, page in enumerate(pages, 1):
+            label = f'{page["page_id"]}:delivery:{index}'
+            _, page_costs = _account_response(
+                _page_response(page, '0' * 64, ids[:index], ids, False), projected_costs,
+                request, context, label)
+            projected_costs += page_costs
+            ack = dict(schema_version='metadata-ack-1', status='acknowledged', preflight_hash='0' * 64,
+                       preflight_id=ident, page_id=page['page_id'], processed=False, body_reads=0)
+            label = f'{page["page_id"]}:ack:{index}'
+            projected_costs += [_response_cost(ack, request, label), _wrapper(request, label + ':wrapper')]
+        overview, measured = _account_response(overview, projected_costs[len(overview_cost):],
+                                               request, context, 'overview')
+        upper = measured[0]['upper']
+        if upper is None or overview_floor is not None and upper <= overview_floor:
+            if not overview_cost:
+                overview_cost = measured
+            break
+        overview_floor = upper
+        overview_cost = measured
+    overview['status'] = _overview_status(overview['budget'])
+    del overview['preflight_hash']
+    frozen = dict(request=request, discovery=discovery, overview=overview, overview_cost=overview_cost, pages=pages)
     checksum = digest(encode(frozen))
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=False)
@@ -176,7 +222,8 @@ def _fresh(frozen):
 
 def _progress(root, checksum):
     path = Path(root) / 'progress.json'
-    state = _json(path) if path.exists() else dict(preflight_hash=checksum, delivered=[], acknowledgements={})
+    state = (_json(path) if path.exists() else
+             dict(preflight_hash=checksum, delivered=[], deliveries=[], acknowledgement_costs=[], acknowledgements={}))
     if state.get('preflight_hash') != checksum:
         raise Conflict('Progress belongs to another preflight')
     return state
@@ -198,7 +245,7 @@ def preflight_status(preflight_dir):
     return result
 
 
-def read_metadata_page(preflight_dir, cursor):
+def read_metadata_page(preflight_dir, cursor, *, approval=None):
     root = Path(preflight_dir)
     with lock_file(root / '.lock'):
         frozen, checksum = _load(root)
@@ -209,10 +256,12 @@ def read_metadata_page(preflight_dir, cursor):
         check(page is not None, 'Cursor belongs to no frozen page')
         state = _progress(root, checksum)
         delivered = state['delivered']
-        cumulative = [p for p in pages if p['page_id'] in delivered or p == page]
-        costs = [_metadata_estimate(frozen['overview'], request, 'overview'), _wrapper(request, 'overview_wrapper')]
-        for record in cumulative:
-            costs += [_page_cost(record, request), _wrapper(request, record['page_id'] + ':wrapper')]
+        ids = [p['page_id'] for p in pages]
+        # Record each physical return, including repeat requests for the same frozen cursor.
+        next_delivered = list(dict.fromkeys(delivered + [page['page_id']]))
+        label = f'{page["page_id"]}:delivery:{len(state["deliveries"]) + 1}'
+        response = _page_response(page, checksum, next_delivered, ids,
+                                  frozen['overview']['budget']['status'] != 'fit')
         context = _same_context(request['context'], request)
         if request['profile'].get('transcript_path') and context != frozen['overview']['budget']['basis']['context']:
             # The live observation may already contain previous deliveries; keep charging their frozen
@@ -220,22 +269,27 @@ def read_metadata_page(preflight_dir, cursor):
             base = frozen['overview']['budget']['basis']['context']
             if context.get('freshness') == 'fresh' and base.get('freshness') == 'fresh':
                 context = dict(context, used_tokens=max(context['used_tokens'], base['used_tokens']))
-        budget = assess_budget(costs, context, request['reserve_tokens'])
-        partial = request.get('partial_acceptance')
-        partial_approved = (isinstance(partial, dict) and isinstance(partial.get('instruction_ref'), str)
-                            and bool(partial['instruction_ref'].strip()) and isinstance(partial.get('user_text'), str)
-                            and bool(partial['user_text'].strip()))
-        if page['oversize'] or budget['status'] != 'fit' and not (budget['status'] == 'unknown' and partial_approved):
+        response, charge = _account_response(response, _delivered_costs(frozen, state), request, context, label)
+        budget = response['budget']
+        approved = False
+        if approval is not None:
+            approval = obj(approval, 'unknown page cost approval')
+            string(approval.get('instruction_ref'), 'approval reference')
+            string(approval.get('user_text'), 'approval original text')
+            check(approval.get('preflight_hash') == checksum and approval.get('page_id') == page['page_id']
+                  and approval.get('delivery_label') == label and approval.get('unknown_items') == budget['unknown_items'],
+                  'Approval must bind this exact page delivery and unknown costs')
+            approved = True
+        if page['oversize'] or budget['status'] != 'fit' and not (budget['status'] == 'unknown' and approved):
             return dict(schema_version='metadata-page-1', status='needs_decision', preflight_id=page['preflight_id'],
                         page_id=page['page_id'], next_cursor=page['next_cursor'], budget=budget,
                         reason='oversize_page' if page['oversize'] else 'cumulative_metadata_budget',
-                        delivered_pages=delivered, unreturned_pages=[p['page_id'] for p in pages if p['page_id'] not in delivered])
-        if page['page_id'] not in delivered:
-            delivered.append(page['page_id'])
-            _write(root / 'progress.json', state)
-        return dict(page, preflight_hash=checksum, budget=budget, body_reads=0,
-                    delivered_pages=delivered, partial=frozen['overview']['budget']['status'] != 'fit',
-                    unreturned_pages=[p['page_id'] for p in pages if p['page_id'] not in delivered])
+                        preflight_hash=checksum, delivery_label=label,
+                        delivered_pages=delivered, unreturned_pages=[key for key in ids if key not in delivered])
+        state['delivered'] = next_delivered
+        state['deliveries'].append(dict(page_id=page['page_id'], costs=charge, approval=approval))
+        _write(root / 'progress.json', state)
+        return response
 
 
 def acknowledge_page(preflight_dir, receipt):
@@ -251,8 +305,14 @@ def acknowledge_page(preflight_dir, receipt):
         check(receipt.get('preflight_hash') == checksum and page_id in state['delivered'],
               'Acknowledgement has no matching delivered page')
         state['acknowledgements'][page_id] = receipt
+        response = dict(schema_version='metadata-ack-1', status='acknowledged', preflight_hash=checksum,
+                        preflight_id=frozen['overview']['preflight_id'], page_id=page_id,
+                        processed=receipt['processed'], body_reads=0)
+        label = f'{page_id}:ack:{len(state["acknowledgement_costs"]) + 1}'
+        state['acknowledgement_costs'].extend([_response_cost(response, frozen['request'], label),
+                                               _wrapper(frozen['request'], label + ':wrapper')])
         _write(root / 'progress.json', state)
-    return preflight_status(root)
+    return response
 
 
 
@@ -281,6 +341,21 @@ def _item_option(row, index):
     if 'unit_id' in item:
         check(mode in ('text', 'delegate_summary') and span['kind'] in ('full', 'lines', 'section'),
               'Formal unit needs a text range')
+    else:
+        suffix = Path(item['source_path']).suffix.lower()
+        media_type = item.get('media_type') or ''
+        is_pdf = suffix == '.pdf' and media_type in ('', 'application/pdf')
+        is_image = suffix in ('.png', '.jpg', '.jpeg') and (not media_type or media_type.startswith('image/'))
+        is_video = media_type.startswith('video/') or suffix in ('.mp4', '.mkv', '.mov', '.webm', '.avi')
+        if mode == 'page_images' or span['kind'] == 'pages':
+            check(is_pdf, 'Page coordinates require a registered PDF')
+        if mode == 'image':
+            check(is_image, 'Image mode requires registered PNG or JPEG')
+        if mode in ('transcript', 'sampled_frames'):
+            check(is_video, 'Subtitle and sampled-frame modes require a registered video')
+        if mode == 'text':
+            check(not is_image and not is_video and (not is_pdf or span['kind'] in ('pages', 'full')),
+                  'Text read mode does not match material or coordinates')
     return dict(item_id=item_id, read_option=dict(option, range=span))
 
 
@@ -405,8 +480,11 @@ def _save_tiers(root, proposal):
         check(entries <= unit_ids and all('unit_id' in index[item] for item in unit_ids),
               'Each tier must include the registered entry unit and unit reads')
         attached = {(index[key]['project_id'], mid) for key in unit_ids for mid in index[key]['material_ids']}
+        selected_units = {(index[key]['project_id'], index[key]['unit_id']) for key in unit_ids}
         required = {key for key, item in index.items() if 'registrations' in item and
-                    any((r['project_id'], r['material_id']) in attached for r in item['registrations'])}
+                    any((r['project_id'], r['material_id']) in attached or
+                        any((r['project_id'], unit) in selected_units for unit in r['unit_ids'])
+                        for r in item['registrations'])}
         cards, reads, skipped = set(), list(units), set()
         for row in array(tier.get('material_entries'), 'material_entries'):
             row = obj(row, 'material entry')
@@ -466,7 +544,7 @@ def _subtract(read, remove, index):
 
 
 def _reading_estimate(read, item, request):
-    from readers import extract_text, inspect_media, inspect_subtitle
+    from readers import extract_text, inspect_media, inspect_pdf, inspect_subtitle
     from budget import estimate_media, estimate_text
     option, profile, mode = read['read_option'], request['profile'], read['read_option']['mode']
     source = _versioned_path(item)
@@ -482,14 +560,28 @@ def _reading_estimate(read, item, request):
             result = estimate(profile, option, sha, (0, len(found['text'].encode('utf-8'))), 'UTF-8 byte upper bound')
             result['assumptions'] = [profile['text_byte_bound_basis']]
         return result
+    if mode == 'page_images':
+        pdf = inspect_pdf(source)
+        if pdf.get('status') != 'ok' or pdf['source_sha256'] != sha or option['range']['end'] > pdf['page_count']:
+            raise Conflict('PDF page image range unavailable: ' + item['item_id'])
+        return estimate(profile, option, sha, reason='Page image context cost adapter is unavailable')
     if mode in ('image', 'sampled_frames', 'transcript'):
         media = inspect_media(source)
         if media.get('source_sha256') != sha:
             raise Conflict('Media unavailable or changed: ' + item['item_id'])
-        if mode == 'transcript' and type(stream := option.get('subtitle_stream')) is int and stream in media.get('subtitle_streams', []):
+        if mode == 'transcript':
+            stream = option.get('subtitle_stream')
+            if type(stream) is not int or stream not in media.get('subtitle_streams', []):
+                raise Conflict('Choose an available subtitle track: ' + item['item_id'])
             subtitle = inspect_subtitle(source, stream)
-            if subtitle.get('source_sha256') == sha:
-                media.update(subtitle)
+            if subtitle.get('source_sha256') != sha:
+                raise Conflict('Specified subtitle track cannot be read: ' + item['item_id'])
+            media.update(subtitle)
+        elif mode == 'sampled_frames':
+            step = option.get('sample_step_seconds')
+            if type(step) not in (int, float) or not 0 < step <= media['duration_seconds'] or (
+                    option['range']['end'] - 1) * step >= media['duration_seconds']:
+                raise Conflict('Sampled frame coordinates exceed video extent: ' + item['item_id'])
         return estimate_media(media, option, profile)
     return estimate(profile, option, sha, reason='This read mode needs a separately verified cost adapter')
 
@@ -509,12 +601,8 @@ def _selection_costs(rows, index, request, *, strict):
 
 
 def _delivered_costs(frozen, progress):
-    request = frozen['request']
-    costs = [_metadata_estimate(frozen['overview'], request, 'overview'), _wrapper(request, 'overview_wrapper')]
-    for page in frozen['pages']:
-        if page['page_id'] in progress['delivered']:
-            costs += [_page_cost(page, request), _wrapper(request, page['page_id'] + ':wrapper')]
-    return costs
+    return (frozen['overview_cost'] + [cost for entry in progress['deliveries'] for cost in entry['costs']]
+            + progress['acknowledgement_costs'])
 
 
 def select_scope(preflight_dir, selection, context):
@@ -618,6 +706,8 @@ def main(argv=None):
             command.add_argument('--preflight', required=True)
             for key in args:
                 command.add_argument('--' + key, required=key != 'cursor')
+            if action == 'page':
+                command.add_argument('--approval-file')
         args = parser.parse_args(argv)
         store = Store(args.project, args.thread)
         if args.action == 'discover':
@@ -630,7 +720,8 @@ def main(argv=None):
         if args.action == 'discover':
             result = create_preflight(request, args.output)
         elif args.action == 'page':
-            result = read_metadata_page(args.preflight, args.cursor)
+            approval = _json(args.approval_file) if args.approval_file else None
+            result = read_metadata_page(args.preflight, args.cursor, approval=approval)
         elif args.action == 'ack-page':
             result = acknowledge_page(args.preflight, _json(args.receipt_file))
         elif args.action == 'status':
@@ -648,5 +739,5 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
-    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stdout.reconfigure(encoding='utf-8', newline='\n')
     sys.exit(main())
