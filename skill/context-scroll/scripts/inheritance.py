@@ -11,7 +11,7 @@ from uuid import uuid4
 from budget import age_seconds, assess_budget, estimate, observe_context
 from catalog import (CatalogTransactionUnavailable, array, catalog_snapshot, chat_key, check, discover_catalogs, integer, match, obj,
                      SHA, string)
-from readers import matches_text_scope, normalize_range
+from readers import matches_registered_text_scope, normalize_range
 from store import Store, StoreError, digest, encode, lock_file
 
 
@@ -94,14 +94,14 @@ def _material_cost(cost, material, profile):
     if cost['kind'] == 'exact_text':
         if (profile.get('tokenizer_verified') is True and isinstance(counter, str) and counter.strip()
                 and counter == profile.get('tokenizer_id') and cost['lower'] == cost['upper']
-                and matches_text_scope(evidence, material['sha256'], option)):
+                and matches_registered_text_scope(evidence, material, option)):
             return cost
-        return dict(unknown, reason='Registered exact text cost lacks a matching verified counter or extraction scope')
+        return dict(unknown, reason='Registered exact text cost lacks a verified counter or scope consistent with the material')
     assumptions = cost.get('assumptions')
     if (isinstance(assumptions, list) and assumptions
             and all(isinstance(item, str) and item.strip() for item in assumptions)
             and (counter is None or isinstance(counter, str) and counter.strip() and counter == profile.get('tokenizer_id'))
-            and (evidence is None or matches_text_scope(evidence, material['sha256'], option))):
+            and (evidence is None or matches_registered_text_scope(evidence, material, option))):
         return cost
     return dict(unknown, reason='Registered estimated cost lacks matching calculation assumptions or scope evidence')
 
@@ -302,7 +302,7 @@ def create_preflight(request, output_dir):
     del overview['preflight_hash']
     reported.pop('preflight_hash', None)
     frozen = dict(request=request, discovery=discovery, overview=overview, overview_cost=overview_cost, pages=pages,
-                  candidate_cost_bindings=2)
+                  candidate_cost_bindings=3)
     checksum = digest(encode(frozen))
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=False)
@@ -321,7 +321,7 @@ def _load(root):
 
 
 def _fresh(frozen):
-    if frozen.get('candidate_cost_bindings') != 2:
+    if frozen.get('candidate_cost_bindings') != 3:
         profile = frozen['request']['profile']
         if any(card['cost_estimates'] != _material_costs(material, profile)
                for card, material in _candidate_cost_cards(frozen['discovery'])):

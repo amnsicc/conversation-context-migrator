@@ -305,7 +305,8 @@ class TestDiscovery(unittest.TestCase):
         q = request(self.projects[2], unit, project_roots=[str(self.projects[1])], page_max_bytes=100_000)
         profile = q['profile']
         profile.update(tokenizer_verified=True, tokenizer_id='SYNTHETIC counter')
-        card = material(self.projects[0], 'M01', 'v1', 'one\ntwo\nthree\nfour\nfive\n')
+        card = material(self.projects[0], 'M01', 'v1', '甲\n乙\n丙\n丁\n戊\n')
+        self.assertEqual(card['bytes'], 20)
         option = dict(mode='text', range=dict(kind='lines', start=1, end=5))
         binding = dict(source_sha256=card['sha256'], version_id=card['version_id'],
                        target_model=profile['target_model'], read_option=option)
@@ -318,6 +319,11 @@ class TestDiscovery(unittest.TestCase):
         estimated = dict(binding, kind='estimated', lower=0, upper=25, method='UTF-8 byte upper bound',
                          assumptions=['SYNTHETIC explicit byte bound for target model'])
         excess = dict(mode='text', range=dict(kind='lines', start=1, end=813))
+        full = dict(mode='text', range=dict(kind='full'))
+        inflated_extent = dict(exact, read_option=excess, range_evidence=dict(
+            evidence, read_option=excess, actual_range=excess['range'], extent=813))
+        incompatible_extractor = dict(exact, read_option=full, range_evidence=dict(
+            evidence, read_option=full, actual_range=full['range'], extractor='pypdf', extent=1))
         card['cost_estimates'] = [
             exact, estimated, dict(kind='estimated', lower=0, upper=0),
             dict(estimated, assumptions=[]), dict(estimated, method=''),
@@ -327,6 +333,8 @@ class TestDiscovery(unittest.TestCase):
             dict(exact, read_option=excess,
                  range_evidence=dict(evidence, read_option=excess, actual_range=excess['range'])),
         ]
+        contradictory_costs = {'inflated_extent': inflated_extent, 'incompatible_extractor': incompatible_extractor}
+        card['cost_estimates'].extend(contradictory_costs.values())
         for data, catalog_path in ((first, path), (second, other_path)):
             data['materials'].append(card)
             catalog_path.write_bytes(encode(data))
@@ -350,18 +358,25 @@ class TestDiscovery(unittest.TestCase):
         for shown in (item, *item['registrations']):
             self.assertEqual(shown['cost_estimates'][:2], [exact, estimated])
             for index, cost in enumerate(shown['cost_estimates'][2:], 2):
-                with self.subTest(registration=shown.get('project_id'), index=index):
+                added_at = len(shown['cost_estimates']) - len(contradictory_costs)
+                label = tuple(contradictory_costs)[index - added_at] if index >= added_at else index
+                with self.subTest(registration=shown.get('project_id'), case=label):
                     self.assertEqual((cost['kind'], cost['lower'], cost['upper']), ('unknown', None, None))
         self.assertEqual({p: p.read_bytes() for p in old_catalogs}, old_catalogs)
 
-        legacy = self.root / 'r6-preflight'
-        create_preflight(q, legacy)
-        path = legacy / 'preflight.json'
-        stored = json.loads(path.read_bytes())
-        frozen = stored['frozen']
-        frozen['candidate_cost_bindings'] = 1
-        frozen['discovery']['materials'][0]['cost_estimates'] = card['cost_estimates']
-        stored['preflight_hash'] = digest(encode(frozen))
-        path.write_bytes(encode(stored))
-        with self.assertRaisesRegex(Conflict, 'create a new preflight'):
-            read_metadata_page(legacy, None)
+        legacy_costs = {1: card['cost_estimates'], 2: [exact, estimated, *contradictory_costs.values()]}
+        for bindings, costs in legacy_costs.items():
+            with self.subTest(legacy_bindings=bindings):
+                legacy = self.root / f'legacy-preflight-{bindings}'
+                create_preflight(q, legacy)
+                path = legacy / 'preflight.json'
+                stored = json.loads(path.read_bytes())
+                frozen = stored['frozen']
+                frozen['candidate_cost_bindings'] = bindings
+                frozen['discovery']['materials'][0]['cost_estimates'] = costs
+                stored['preflight_hash'] = digest(encode(frozen))
+                original_bytes = encode(stored)
+                path.write_bytes(original_bytes)
+                with self.assertRaisesRegex(Conflict, 'create a new preflight'):
+                    read_metadata_page(legacy, None)
+                self.assertEqual(path.read_bytes(), original_bytes)

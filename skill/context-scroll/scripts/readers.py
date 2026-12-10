@@ -131,6 +131,10 @@ def _pdf(data, span):
     return '\n\f\n'.join(chunks), {'page_count': count, 'extractor': 'pypdf'}
 
 
+def _text_extractor(source):
+    return {'.pdf': 'pypdf', '.docx': 'ooxml'}.get(Path(source).suffix.lower(), 'utf8')
+
+
 def extract_text(source, read_option):
     source = Path(source)
     sha = None
@@ -142,14 +146,13 @@ def extract_text(source, read_option):
         requested = dict(read_option, mode=mode, range=span)
         data = source.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
-        suffix = source.suffix.lower()
+        extractor = _text_extractor(source)
         details = {}
-        if suffix == '.pdf':
+        if extractor == 'pypdf':
             text, details = _pdf(data, span)
-            extractor, extent = 'pypdf', details['page_count']
-        elif suffix == '.docx':
+            extent = details['page_count']
+        elif extractor == 'ooxml':
             text, span, extent = _slice(_docx(data), span)
-            extractor = 'ooxml'
             details = {'extractor': 'ooxml', 'coverage': 'main document paragraphs and table cells',
                        'excluded': ['headers', 'footers', 'footnotes', 'embedded media']}
         else:
@@ -157,7 +160,6 @@ def extract_text(source, read_option):
             if '\x00' in text:
                 raise Unsupported('Binary or non-UTF-8 text')
             text, span, extent = _slice(text, span)
-            extractor = 'utf8'
         evidence = dict(schema_version='text-scope-1', source_sha256=sha, read_option=requested,
                         actual_range=span, extractor=extractor, extent=extent)
         return dict(status='ok', text=text, source_sha256=sha, actual_range=span,
@@ -188,6 +190,29 @@ def matches_text_scope(evidence, source_sha256, read_option):
     coordinates = 'pages' if extractor == 'pypdf' else 'lines'
     return (actual['kind'] == coordinates and actual['end'] <= extent
             and (actual == requested or requested['kind'] == 'section' and coordinates == 'lines'))
+
+
+def matches_registered_text_scope(evidence, material, read_option):
+    """Cross-check extraction evidence against independent catalog attributes."""
+    if not matches_text_scope(evidence, material['sha256'], read_option):
+        return False
+    extractor = _text_extractor(material['source_path'])
+    size = material.get('bytes')
+    if evidence['extractor'] != extractor or type(size) is not int or size < 0:
+        return False
+    media = (material.get('media_type') or '').partition(';')[0].strip().lower()
+    unspecified = media in ('', 'application/octet-stream')
+    if extractor == 'pypdf':
+        return size > 0 and (unspecified or media == 'application/pdf')
+    if extractor == 'ooxml':
+        return size > 0 and (unspecified or
+                             media == 'application/vnd.openxmlformats-officedocument.wordprocessingml.document')
+    textual = (media.startswith('text/') or media.endswith(('+json', '+xml')) or media in (
+        'application/json', 'application/xml', 'application/javascript', 'application/x-javascript',
+        'application/yaml', 'application/x-yaml', 'application/sql', 'application/x-python-code', 'application/x-sh',
+    ))
+    # Each line in the decoded UTF-8 source consumes at least one source byte.
+    return (unspecified or textual) and evidence['extent'] <= size
 
 
 def _dimensions(data):
