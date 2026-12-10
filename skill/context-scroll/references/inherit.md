@@ -17,7 +17,9 @@
 - `tiers --preflight <目录> --tiers-file <JSON>` 接收绑定 `preflight_hash` 的
   `tiers` 对象。三档各含 `unit_reads` 和 `material_entries`。
   条目用机器 `item_id`。读项使用 `read_option: {mode, range}`。材料还带
-  `decision: read/skip` 与具体 `reason`。可直接对比各档预算。
+  `decision: read/skip` 与具体 `reason`。程序返回并保存各档实际读项、分项估计及包装开销，
+  以 `read_item_id` 关联读项。各档合计沿用当前窗口、累计目录账本及对应档的分项估计。
+  模型提交的成本字段会被省略。以前保存的提案需重新准备。
 - `select --preflight <目录> --selection-file <JSON> --context-file <JSON>` 接收
   `preflight_hash`、`tiers_hash`、档位 `tier`、原指令定位 `instruction_ref`、原文
   `user_text` 与 `add/remove`。同读法的坐标交叠会合并。删除用 item_id 整项删除，

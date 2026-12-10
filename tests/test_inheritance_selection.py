@@ -7,7 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/context-scroll/scripts'))
 from inheritance import Conflict, acknowledge_page, create_preflight, preflight_status, read_metadata_page, save_tiers, select_scope
 from s2_fixture import A, B, edge, material, put, read, request
-from store import encode
+from store import digest, encode
 
 
 class TestSelection(unittest.TestCase):
@@ -64,6 +64,51 @@ class TestSelection(unittest.TestCase):
                 expected = (self.root / 'M01v1.txt').read_bytes().splitlines(keepends=True)[:end]
                 self.assertEqual(cost['upper'], sum(map(len, expected)))
                 self.assertEqual(cost['read_option']['range'], {'kind': 'lines', 'start': 1, 'end': end})
+
+    def test_tiers_persist_program_costs_and_drop_supplied_cost_fields(self):
+        fake = dict(kind='exact_text', target_model='SYNTHETIC wrong', upper=0, lower=0,
+                    source_sha256='0' * 64, method='SYNTHETIC injected cost')
+        for end, tier in enumerate(self.tiers.values(), 1):
+            tier['material_entries'][0]['read_option']['range']['end'] = end
+        recommended = self.tiers['recommended']
+        recommended['costs'] = [fake]
+        recommended['unit_reads'][0]['costs'] = [fake]
+        recommended['material_entries'][0]['costs'] = [fake]
+        recommended['material_entries'][0]['read_option']['costs'] = [fake]
+        recommended['support'] = ['SYNTHETIC reason']
+        progress = self.output / 'progress.json'
+        before = json.loads(progress.read_bytes())
+        frozen = json.loads((self.output / 'preflight.json').read_bytes())['frozen']
+        prior = frozen['overview_cost'] + before['report_costs']
+        prior += [cost for delivery in before['deliveries'] for cost in delivery['costs']]
+        plan = self.save()
+        stored = json.loads((self.output / 'tiers.json').read_bytes())
+        self.assertEqual(plan, stored)
+        self.assertNotIn(fake['method'], str(plan))
+        self.assertEqual(plan['tiers']['recommended']['support'], recommended['support'])
+        source = (self.root / 'M01v1.txt').read_bytes()
+        for end, tier in enumerate(plan['tiers'].values(), 1):
+            item = next(c for c in tier['costs'] if c['read_item_id'] == 'material:M01:v1' and c['source_sha256'])
+            self.assertEqual(item['upper'], sum(map(len, source.splitlines(keepends=True)[:end])))
+            self.assertEqual(item['source_sha256'], digest(source))
+            self.assertEqual(item['target_model'], self.q['profile']['target_model'])
+            self.assertEqual(item['version_id'], 'v1')
+            self.assertEqual(item['method'], 'UTF-8 byte upper bound')
+            self.assertEqual(item['read_option'], {'mode': 'text', 'range': {'kind': 'lines', 'start': 1, 'end': end}})
+            self.assertEqual(len(tier['costs']), 4)
+            self.assertEqual(tier['budget']['added_upper'], sum(c['upper'] for c in prior + tier['costs']))
+        after = json.loads(progress.read_bytes())['report_costs']
+        self.assertEqual(after[-2]['upper'], len(encode(dict(plan, ok=True))))
+        self.assertEqual(after[-1]['upper'], self.q['profile']['wrapper_estimate']['upper'])
+
+    def test_selection_requires_rebuilding_previous_tier_schema(self):
+        previous = self.save()
+        previous['schema_version'] = 'tiers-1'
+        del previous['tiers_hash']
+        previous['tiers_hash'] = digest(encode(previous))
+        (self.output / 'tiers.json').write_bytes(encode(previous))
+        with self.assertRaisesRegex(Conflict, 'rebuild tier proposal'):
+            self.select(previous)
 
     def test_overlap_subtraction_and_bad_entry_removal(self):
         tiers = self.save()

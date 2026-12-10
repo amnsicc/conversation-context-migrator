@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from budget import age_seconds, assess_budget, estimate, observe_context
 from catalog import (CatalogTransactionUnavailable, array, catalog_snapshot, chat_key, check, discover_catalogs, integer, match, obj,
-                     SHA, string)
+                     SHA, string, strings)
 from readers import normalize_range
 from store import Store, StoreError, digest, encode, lock_file
 
@@ -460,7 +460,11 @@ def _item_option(row, index):
         if mode == 'text':
             check(not is_image and not is_video and (not is_pdf or span['kind'] in ('pages', 'full')),
                   'Text read mode does not match material or coordinates')
-    return dict(item_id=item_id, read_option=dict(option, range=span))
+    resolved = dict(mode=mode, range=span)
+    mode_field = {'transcript': 'subtitle_stream', 'sampled_frames': 'sample_step_seconds'}.get(mode)
+    if mode_field is not None and mode_field in option:
+        resolved[mode_field] = option[mode_field]
+    return dict(item_id=item_id, read_option=resolved)
 
 
 def _option_key(read):
@@ -594,20 +598,23 @@ def _save_tiers(root, proposal):
                     any((r['project_id'], r['material_id']) in attached or
                         any((r['project_id'], unit) in selected_units for unit in r['unit_ids'])
                         for r in item['registrations'])}
-        cards, reads, skipped = set(), list(units), set()
+        cards, reads, skipped, material_entries = set(), list(units), set(), []
         for row in array(tier.get('material_entries'), 'material_entries'):
             row = obj(row, 'material entry')
             item_id = string(row.get('item_id'), 'material item_id')
             check(item_id in index and 'registrations' in index[item_id], 'Unknown material version')
-            string(row.get('reason'), 'material read or skip reason')
+            reason = string(row.get('reason'), 'material read or skip reason')
             cards.add(item_id)
             choice = row.get('decision')
             if choice == 'skip':
                 check(item_id not in skipped and row.get('read_option') is None, 'Invalid skipped material')
                 skipped.add(item_id)
+                entry = dict(item_id=item_id)
             else:
                 check(choice == 'read', 'Material decision must be read or skip')
-                reads.append(_item_option(row, index))
+                entry = _item_option(row, index)
+                reads.append(entry)
+            material_entries.append(dict(entry, decision=choice, reason=reason))
         check(required <= cards and (unit_ids | cards) <= visible, 'Tier omits attached materials or uses unseen metadata')
         check(not skipped.intersection(row['item_id'] for row in reads), 'Material cannot be both read and skipped')
         explicit = [_resolve_section(row, index) for row in reads]
@@ -619,8 +626,12 @@ def _save_tiers(root, proposal):
                 _reading_estimate(row, index[row['item_id']], request)
         costs = _selection_costs(reads, index, request)
         report = assess_budget(metadata_costs + costs, observation, request['reserve_tokens'])
-        normalized[name] = dict(tier, resolved_items=reads, budget=report)
-    result = dict(schema_version='tiers-1', status='ready', preflight_hash=checksum, tiers=normalized,
+        normalized[name] = dict(unit_reads=units, material_entries=material_entries,
+                                resolved_items=reads, costs=costs, budget=report)
+        if (support := tier.get('support')) is not None:
+            normalized[name]['support'] = (strings(support, 'tier support') if isinstance(support, list)
+                                           else string(support, 'tier support'))
+    result = dict(schema_version='tiers-2', status='ready', preflight_hash=checksum, tiers=normalized,
                   host_thread=frozen['request']['host_thread'], partial=partial, unprocessed_pages=omitted,
                   partial_acceptance=proposal.get('partial_acceptance'))
     if gaps := _unavailable_sources(frozen['discovery']):
@@ -710,7 +721,10 @@ def _selection_costs(rows, index, request):
     for n, row in enumerate(rows):
         item = index[row['item_id']]
         cost = _reading_estimate(row, item, request)
-        costs += [dict(cost, item_id=f'{row["item_id"]}:{n}'), _wrapper(request, f'wrapper:{n}')]
+        read_id = row['item_id']
+        version = {'version_id': item['version_id']} if 'version_id' in item else {}
+        costs += [dict(cost, item_id=f'{read_id}:{n}', read_item_id=read_id, **version),
+                  dict(_wrapper(request, f'wrapper:{n}'), read_item_id=read_id)]
     return costs
 
 
@@ -729,6 +743,8 @@ def _select_scope(root, selection, context):
     frozen, checksum = _load(root)
     _fresh(frozen)
     tiers = _json(root / 'tiers.json')
+    if tiers.get('schema_version') != 'tiers-2':
+        raise Conflict('Stored tiers lack program cost evidence; rebuild tier proposal')
     binding = {k: v for k, v in tiers.items() if k != 'tiers_hash'}
     if (tiers['tiers_hash'] != digest(encode(binding)) or selection.get('preflight_hash') != checksum or
             tiers.get('preflight_hash') != checksum or selection.get('tiers_hash') != tiers['tiers_hash']):
