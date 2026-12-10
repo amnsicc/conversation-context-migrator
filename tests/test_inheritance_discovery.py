@@ -1,3 +1,4 @@
+import json
 import subprocess
 import sys
 import tempfile
@@ -165,3 +166,52 @@ class TestDiscovery(unittest.TestCase):
         tiny = create_preflight(q, self.root / 'tiny')
         self.assertEqual(tiny['status'], 'preflight_budget_exceeded')
         self.assertLessEqual(len(encode(dict(tiny, ok=True))), 200)
+
+    def test_cli_rejected_cursor_counts_toward_next_page_budget(self):
+        _, _, unit = self.entries[0]
+        q = request(self.projects[1], unit)
+        wrapper = 5
+        q['profile']['wrapper_estimate'] = {
+            'lower': wrapper, 'upper': wrapper, 'basis': 'SYNTHETIC wrapper',
+        }
+        script = Path(__file__).resolve().parents[1] / 'skill/context-scroll/scripts/inheritance.py'
+
+        def invoke(path, *options, code=0, project=None):
+            result = subprocess.run(
+                [sys.executable, '-B', str(script), '--project', str(project or self.projects[1]),
+                 '--thread', D, 'page', '--preflight', str(path), *options],
+                capture_output=True, check=False,
+            )
+            self.assertEqual(result.returncode, code, result.stderr)
+            return json.loads(result.stdout), len(result.stdout) + wrapper
+
+        old = self.root / 'old'
+        previous = create_preflight(q, old)
+        baseline, _ = invoke(old)
+        foreign_cursor = previous['first_cursor']
+
+        for tight in (False, True):
+            with self.subTest(tight=tight):
+                site = self.root / f'current-{tight}'
+                if tight:
+                    q['context']['window_tokens'] = (q['context']['used_tokens'] + q['reserve_tokens']
+                                                     + baseline['budget']['added_upper'] + 75)
+                report = create_preflight(q, site)
+                actual = len(encode(dict(report, ok=True))) + wrapper
+                if tight:
+                    control = self.root / 'control'
+                    create_preflight(q, control)
+                    self.assertEqual(invoke(control)[0]['status'], 'delivered_metadata')
+                invoke(site, project=self.projects[2], code=3)
+                self.assertFalse((site / 'progress.json').exists())
+                for _ in range(3):
+                    error, cost = invoke(site, '--cursor', foreign_cursor, code=2)
+                    self.assertFalse(error['ok'])
+                    self.assertIn('belongs to no frozen page', error['error'])
+                    actual += cost
+                page, cost = invoke(site)
+                if tight:
+                    self.assertEqual(page['status'], 'needs_decision')
+                else:
+                    self.assertEqual(page['status'], 'delivered_metadata')
+                    self.assertGreaterEqual(page['budget']['added_upper'], actual + cost)

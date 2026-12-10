@@ -116,7 +116,7 @@ def _pages(discovery, request, ident):
 
 
 def _response_cost(response, request, label):
-    return _metadata_estimate(dict(response, ok=True), request, label)
+    return _metadata_estimate(dict(response, ok=response.get('ok', True)), request, label)
 
 
 def _delivery_costs(response, request, label):
@@ -782,7 +782,31 @@ class Parser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
+_CLI_ERRORS = (Conflict, StoreError, OSError, ValueError, TypeError, KeyError, UnicodeError)
+
+
+def _record_cli_error(root, expected_hash, action, response):
+    with lock_file(root / '.lock'):
+        frozen, checksum = _load(root)
+        if checksum != expected_hash:
+            raise Conflict('Preflight changed while recording the error response')
+        state = _progress(root, checksum)
+        request = frozen['request']
+        context = _same_context(request['context'], request)
+        prior = assess_budget(_delivered_costs(frozen, state), context, request['reserve_tokens'])
+        room = prior['remaining_after_read']
+        label = f'cli:{action}:error:{len(state["report_costs"]) // 2 + 1}'
+        upper, costs = _delivery_costs(response, request, label)
+        if room is not None and upper is not None and upper > room:
+            response = dict(response, error='Diagnostic exceeds remaining budget')
+            _, costs = _delivery_costs(response, request, label)
+        state['report_costs'].extend(costs)
+        _write(root / 'progress.json', state)
+        return response
+
+
 def main(argv=None):
+    bound_preflight = None
     try:
         parser = Parser()
         parser.add_argument('--project', required=True)
@@ -806,10 +830,12 @@ def main(argv=None):
         if args.action == 'discover':
             request = _json(args.request_file)
         else:
-            frozen, _ = _load(args.preflight)
+            frozen, checksum = _load(args.preflight)
             request = frozen['request']
         if Path(request.get('host_project', '')).resolve() != store.project or request.get('host_thread') != store.thread:
             raise Conflict('Preflight belongs to another host project or thread')
+        if args.action != 'discover':
+            bound_preflight = (Path(args.preflight), checksum, args.action)
         if args.action == 'discover':
             result = create_preflight(request, args.output)
         elif args.action == 'page':
@@ -825,9 +851,15 @@ def main(argv=None):
             result = select_scope(args.preflight, _json(args.selection_file), _json(args.context_file))
         print(encode(dict(result, ok=True)).decode('utf-8'), end='')
         return 0
-    except (Conflict, StoreError, OSError, ValueError, TypeError, KeyError, UnicodeError) as exc:
+    except _CLI_ERRORS as exc:
         code = exc.code if isinstance(exc, StoreError) else 3 if isinstance(exc, Conflict) else 4 if isinstance(exc, OSError) else 2
-        print(encode(dict(schema_version='inheritance-error-1', status='error', ok=False, error=str(exc))).decode('utf-8'), end='')
+        response = dict(schema_version='inheritance-error-1', status='error', ok=False, error=str(exc))
+        if bound_preflight is not None:
+            try:
+                response = _record_cli_error(*bound_preflight, response)
+            except _CLI_ERRORS:
+                response['accounting'] = 'unavailable'
+        print(encode(response).decode('utf-8'), end='')
         return code
 
 
