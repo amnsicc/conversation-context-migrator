@@ -9,7 +9,7 @@ import tempfile
 from uuid import uuid4
 
 from budget import age_seconds, assess_budget, estimate, observe_context
-from catalog import (array, catalog_snapshot, chat_key, check, discover_catalogs, integer, match, obj,
+from catalog import (CatalogTransactionUnavailable, array, catalog_snapshot, chat_key, check, discover_catalogs, integer, match, obj,
                      SHA, string)
 from readers import normalize_range
 from store import Store, StoreError, digest, encode, lock_file
@@ -50,6 +50,58 @@ def _same_context(context, request):
             or age is None or not 0 <= age <= ttl):
         result['freshness'] = 'unknown'
     return result
+
+
+def _preflight_context(frozen):
+    request = frozen['request']
+    context = _same_context(request['context'], request)
+    baseline = frozen['overview']['budget']['basis']['context']
+    if (request['profile'].get('transcript_path') and context.get('freshness') == 'fresh'
+            and baseline.get('freshness') == 'fresh'):
+        # Retain the conservative occupancy floor while charging the delivery ledger.
+        context = dict(context, used_tokens=max(context['used_tokens'], baseline['used_tokens']))
+    return context
+
+
+def _unavailable_sources(discovery):
+    return [warning for warning in discovery['warnings'] if warning['kind'] == 'unavailable_project']
+
+
+def _material_costs(material, profile):
+    results = []
+    for cost in material['cost_estimates']:
+        kind = cost['kind']
+        if kind == 'exact_text':
+            try:
+                row = _item_option(dict(item_id=material['item_id'], read_option=cost.get('read_option')),
+                                   {material['item_id']: material})
+                option = row['read_option']
+                text_mode = (option['mode'] == 'text' or option['mode'] == 'transcript'
+                             and type(option.get('subtitle_stream')) is int and option['subtitle_stream'] >= 0)
+            except ValueError:
+                text_mode = False
+            if (text_mode and material['sha256'] and cost.get('source_sha256') == material['sha256']
+                    and cost.get('version_id', material['version_id']) == material['version_id']
+                    and cost.get('target_model') == profile['target_model']
+                    and profile.get('tokenizer_verified') is True
+                    and all(isinstance(cost.get(key), str) and cost[key].strip() for key in ('counter_id', 'method'))
+                    and cost['counter_id'] == profile.get('tokenizer_id')
+                    and cost['lower'] is not None and cost['lower'] == cost['upper']):
+                results.append(cost)
+                continue
+            cost = estimate(profile, source_sha256=material['sha256'],
+                            reason='Registered exact text cost has no matching version, model, read option or verified counter')
+        elif kind == 'unknown':
+            cost = dict(cost, lower=None, upper=None)
+        results.append(cost)
+    return results
+
+
+def _candidate_cost_cards(discovery):
+    for card in discovery['materials']:
+        yield card, card
+        for registration in card['registrations']:
+            yield registration, dict(registration, item_id=card['item_id'], source_path=registration['read_path'])
 
 
 def _metadata_estimate(value, request, label, *, text=None):
@@ -181,6 +233,9 @@ def create_preflight(request, output_dir):
     reserve = integer(request.get('reserve_tokens'), 'reserve_tokens')
     roots = array(request.get('project_roots', []), 'project_roots')
     discovery = discover_catalogs(Path(request['entry']), [Path(string(root, 'root')) for root in roots])
+    for card, material in _candidate_cost_cards(discovery):
+        card['cost_estimates'] = _material_costs(material, request['profile'])
+    gaps = _unavailable_sources(discovery)
     ident = uuid4().hex
     pages = _pages(discovery, request, ident)
     context = _same_context(request['context'], request)
@@ -190,6 +245,8 @@ def create_preflight(request, output_dir):
                     first_cursor=pages[0]['cursor'] if pages else None, page_count=len(pages),
                     oversized_pages=[p['page_id'] for p in pages if p['oversize']],
                     coverage_limit=discovery['coverage_limit'], body_reads=0, events_recorded=0)
+    if gaps:
+        overview['unavailable_sources'] = gaps
     ids = [p['page_id'] for p in pages]
     overview.update(status='preflight_budget_exceeded', delivered_pages=[], unreturned_pages=ids,
                     processed_pages=[], content_reads=0, preflight_hash='0' * 64)
@@ -200,7 +257,7 @@ def create_preflight(request, output_dir):
         for index, page in enumerate(pages, 1):
             label = f'{page["page_id"]}:delivery:{index}'
             _, page_costs = _account_response(
-                _page_response(page, '0' * 64, ids[:index], ids, False), projected_costs,
+                _page_response(page, '0' * 64, ids[:index], ids, bool(gaps)), projected_costs,
                 request, context, label)
             projected_costs += page_costs
             ack = dict(schema_version='metadata-ack-1', status='acknowledged', preflight_hash='0' * 64,
@@ -217,6 +274,8 @@ def create_preflight(request, output_dir):
         overview_floor = upper
         overview_cost = measured
     overview['status'] = _overview_status(overview['budget'])
+    if gaps and overview['status'] == 'scanned':
+        overview['status'] = 'needs_decision'
     reported = overview.copy()
     room = overview['budget']['available_after_reserve']
     individual_upper = (sum(x['upper'] for x in overview_cost)
@@ -229,7 +288,8 @@ def create_preflight(request, output_dir):
         reported, overview_cost = _bounded_notice(reported, request, 'overview', room)
     del overview['preflight_hash']
     reported.pop('preflight_hash', None)
-    frozen = dict(request=request, discovery=discovery, overview=overview, overview_cost=overview_cost, pages=pages)
+    frozen = dict(request=request, discovery=discovery, overview=overview, overview_cost=overview_cost, pages=pages,
+                  candidate_cost_bindings=1)
     checksum = digest(encode(frozen))
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=False)
@@ -248,13 +308,25 @@ def _load(root):
 
 
 def _fresh(frozen):
+    if not frozen.get('candidate_cost_bindings'):
+        profile = frozen['request']['profile']
+        if any(card['cost_estimates'] != _material_costs(material, profile)
+               for card, material in _candidate_cost_cards(frozen['discovery'])):
+            raise Conflict('Frozen candidate costs lack validated bindings; create a new preflight')
     try:
         for version in frozen['discovery']['source_versions']:
             _, current = catalog_snapshot(version['root'])
             if current != version:
                 raise Conflict('Source catalog version changed: ' + version['root'])
-    except (OSError, ValueError, StoreError) as exc:
+    except (OSError, ValueError, StoreError, KeyError, TypeError) as exc:
         raise Conflict('Preflight source unavailable or stale: ' + str(exc)) from exc
+    for gap in _unavailable_sources(frozen['discovery']):
+        try:
+            catalog_snapshot(gap['root'])
+        except (OSError, ValueError, StoreError, KeyError, TypeError) as exc:
+            if bool(gap.get('transaction_blocked')) == isinstance(exc, CatalogTransactionUnavailable):
+                continue
+        raise Conflict('Previously unscanned source changed; create a new preflight: ' + gap['root'])
 
 
 def _progress(root, checksum):
@@ -271,14 +343,16 @@ def preflight_status(preflight_dir):
     with lock_file(root / '.lock'):
         frozen, checksum = _load(root)
         state = _progress(root, checksum)
-        result = _status(frozen, checksum, state)
-        return _report(root, frozen, state, result, 'status')
+        context = _preflight_context(frozen)
+        budget = assess_budget(_delivered_costs(frozen, state), context, frozen['request']['reserve_tokens'])
+        result = _status(frozen, checksum, state, budget)
+        return _report(root, frozen, state, result, 'status', context=context)
 
 
 def _report(root, frozen, state, result, kind, *, context=None):
     request = frozen['request']
     if context is None:
-        context = _same_context(request['context'], request)
+        context = _preflight_context(frozen)
     label = 'selection_response' if kind == 'select' else kind + ':response'
     prior = assess_budget(_delivered_costs(frozen, state), context, request['reserve_tokens'])
     room = prior['remaining_after_read']
@@ -292,16 +366,23 @@ def _report(root, frozen, state, result, kind, *, context=None):
     return result
 
 
-def _status(frozen, checksum, state):
+def _status(frozen, checksum, state, budget):
     ids = [p['page_id'] for p in frozen['pages']]
     result = dict(frozen['overview'], preflight_hash=checksum, delivered_pages=state['delivered'],
                   processed_pages=[p for p, r in state['acknowledgements'].items() if r['processed']],
-                  unreturned_pages=[i for i in ids if i not in state['delivered']], body_reads=0)
+                  unreturned_pages=[i for i in ids if i not in state['delivered']], body_reads=0, budget=budget)
     try:
         _fresh(frozen)
     except Conflict as exc:
         return dict(result, status='stale', reason=str(exc))
-    if len(result['processed_pages']) == len(ids) and result['budget']['status'] == 'fit':
+    gaps = _unavailable_sources(frozen['discovery'])
+    if gaps:
+        return dict(result, status='needs_decision', reason='pending_source_transaction' if
+                    any(gap.get('transaction_blocked') for gap in gaps) else 'unscanned_sources',
+                    unavailable_sources=gaps)
+    if budget['status'] != 'fit':
+        return dict(result, status='needs_decision', reason='cumulative_metadata_budget')
+    if len(result['processed_pages']) == len(ids) and frozen['overview']['budget']['status'] == 'fit':
         result['status'] = 'complete'
     return result
 
@@ -321,15 +402,9 @@ def read_metadata_page(preflight_dir, cursor, *, approval=None):
         # Record each physical return, including repeat requests for the same frozen cursor.
         next_delivered = list(dict.fromkeys(delivered + [page['page_id']]))
         label = f'{page["page_id"]}:delivery:{len(state["deliveries"]) + 1}'
-        response = _page_response(page, checksum, next_delivered, ids,
-                                  frozen['overview']['budget']['status'] != 'fit')
-        context = _same_context(request['context'], request)
-        if request['profile'].get('transcript_path') and context != frozen['overview']['budget']['basis']['context']:
-            # The live observation may already contain previous deliveries; keep charging their frozen
-            # allowance, so refreshed observations cannot accidentally credit the same page twice.
-            base = frozen['overview']['budget']['basis']['context']
-            if context.get('freshness') == 'fresh' and base.get('freshness') == 'fresh':
-                context = dict(context, used_tokens=max(context['used_tokens'], base['used_tokens']))
+        partial = frozen['overview']['budget']['status'] != 'fit' or bool(_unavailable_sources(frozen['discovery']))
+        response = _page_response(page, checksum, next_delivered, ids, partial)
+        context = _preflight_context(frozen)
         response, charge = _account_response(response, _delivered_costs(frozen, state), request, context, label)
         budget = response['budget']
         approved = False
@@ -498,13 +573,14 @@ def _resolve_section(read, index):
     return dict(read, read_option=dict(option, range=result['actual_range']))
 
 
-def _partial_approval(value, checksum, missing):
+def _partial_approval(value, checksum, missing, roots):
     if value is None:
         return False
     value = obj(value, 'partial acceptance')
     string(value.get('instruction_ref'), 'partial acceptance reference')
     string(value.get('user_text'), 'partial acceptance original text')
-    check(value.get('preflight_hash') == checksum and value.get('unprocessed_pages') == missing,
+    check(value.get('preflight_hash') == checksum and value.get('unprocessed_pages') == missing
+          and value.get('unscanned_roots', []) == roots,
           'Partial approval must bind current omissions and preflight hash')
     return True
 
@@ -512,10 +588,14 @@ def _partial_approval(value, checksum, missing):
 def _processed(frozen, progress, checksum, partial):
     done = {page for page, receipt in progress['acknowledgements'].items() if receipt['processed']}
     missing = [p['page_id'] for p in frozen['pages'] if p['page_id'] not in done]
+    gaps = _unavailable_sources(frozen['discovery'])
+    if any(gap.get('transaction_blocked') for gap in gaps):
+        raise Conflict('Source transaction visibility unresolved; dependent selection is paused')
     budget_unresolved = frozen['overview']['budget']['status'] != 'fit'
-    if (missing or budget_unresolved) and not _partial_approval(partial, checksum, missing):
+    incomplete = bool(missing or gaps or budget_unresolved)
+    if incomplete and not _partial_approval(partial, checksum, missing, [gap['root'] for gap in gaps]):
         raise Conflict('Candidate processing is incomplete or exceeds the budget; explicit partial scope required')
-    return done, missing, bool(missing or budget_unresolved)
+    return done, missing, incomplete
 
 
 def _visible(frozen, done):
@@ -543,7 +623,7 @@ def _save_tiers(root, proposal):
     normalized, previous = {}, []
     request = frozen['request']
     metadata_costs = _delivered_costs(frozen, _progress(root, checksum))
-    observation = _same_context(request['context'], request)
+    observation = _preflight_context(frozen)
     for name in TIERS:
         tier = obj(tiers[name], 'tier')
         units = [_item_option(row, index) for row in array(tier.get('unit_reads'), 'unit_reads')]
@@ -572,15 +652,21 @@ def _save_tiers(root, proposal):
                 reads.append(_item_option(row, index))
         check(required <= cards and (unit_ids | cards) <= visible, 'Tier omits attached materials or uses unseen metadata')
         check(not skipped.intersection(row['item_id'] for row in reads), 'Material cannot be both read and skipped')
-        reads = _merged([_resolve_section(row, index) for row in reads])
+        explicit = [_resolve_section(row, index) for row in reads]
+        reads = _merged(explicit)
         check(all(any(_covers(current, old) for current in reads) for old in previous), 'Tier ranges are not nested')
         previous = reads
-        costs = _selection_costs(reads, index, request, strict=False)
+        for row in explicit:
+            if row not in reads:
+                _reading_estimate(row, index[row['item_id']], request)
+        costs = _selection_costs(reads, index, request)
         report = assess_budget(metadata_costs + costs, observation, request['reserve_tokens'])
         normalized[name] = dict(tier, resolved_items=reads, budget=report)
     result = dict(schema_version='tiers-1', status='ready', preflight_hash=checksum, tiers=normalized,
                   host_thread=frozen['request']['host_thread'], partial=partial, unprocessed_pages=omitted,
                   partial_acceptance=proposal.get('partial_acceptance'))
+    if gaps := _unavailable_sources(frozen['discovery']):
+        result['unavailable_sources'] = gaps
     result['tiers_hash'] = digest(encode(result))
     _write(root / 'tiers.json', result)
     return _report(root, frozen, _progress(root, checksum), result, 'tiers')
@@ -661,16 +747,11 @@ def _reading_estimate(read, item, request):
     return estimate(profile, option, sha, reason='This read mode needs a separately verified cost adapter')
 
 
-def _selection_costs(rows, index, request, *, strict):
+def _selection_costs(rows, index, request):
     costs = []
     for n, row in enumerate(rows):
         item = index[row['item_id']]
-        try:
-            cost = _reading_estimate(row, item, request)
-        except Conflict as exc:
-            if strict:
-                raise
-            cost = estimate(request['profile'], row['read_option'], item.get('sha256'), reason=str(exc))
+        cost = _reading_estimate(row, item, request)
         costs += [dict(cost, item_id=f'{row["item_id"]}:{n}'), _wrapper(request, f'wrapper:{n}')]
     return costs
 
@@ -706,6 +787,7 @@ def _select_scope(root, selection, context):
     if omitted != tiers['unprocessed_pages'] or partial != tiers['partial']:
         raise Conflict('Candidate scope changed; rebuild tier proposal')
     rows = tiers['tiers'][tier]['resolved_items']
+    gaps = _unavailable_sources(frozen['discovery'])
     index = _index(frozen)
     add = array(selection.get('add', []), 'add')
     remove = array(selection.get('remove', []), 'remove')
@@ -732,11 +814,13 @@ def _select_scope(root, selection, context):
             if read['read_option']['range']['kind'] != 'full':
                 _reading_estimate(read, index[read['item_id']], request)
         rows = _merged(rows + normalized_add)
-        costs = _selection_costs(rows, index, request, strict=True)
+        costs = _selection_costs(rows, index, request)
     except Conflict as exc:
         result = dict(schema_version='selection-1', status='needs_decision', reason=str(exc), preflight_hash=checksum,
                       host_thread=request['host_thread'], resolved_items=rows, partial=partial,
                       unprocessed_pages=omitted, content_reads=0)
+        if gaps:
+            result['unavailable_sources'] = gaps
         return _report(root, frozen, _progress(root, checksum), result, 'select',
                        context=_same_context(context, request))
     _fresh(frozen)
@@ -752,6 +836,8 @@ def _select_scope(root, selection, context):
                   resolved_items=rows, selected_ids=sorted({row['item_id'] for row in rows}),
                   versions={row['item_id']: index[row['item_id']].get('sha256') for row in rows},
                   costs=costs, partial=partial, unprocessed_pages=omitted, content_reads=0)
+    if gaps:
+        result['unavailable_sources'] = gaps
     scope = {key: result[key] for key in ('preflight_hash', 'tiers_hash', 'intent', 'versions',
                                         'resolved_items', 'instruction_ref', 'user_text')}
     result['scope_hash'] = digest(encode(scope))

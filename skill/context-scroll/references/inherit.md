@@ -12,6 +12,7 @@
   接收 `page_id`、`preflight_hash`、`instruction_ref` 和布尔 `processed`。
   为收到并声明处理的页保留两类状态。程序测试的 ack 标记 SYNTHETIC。
 - `status --preflight <目录>` 返回已扫描、已交付、调用方声明处理和未交付范围，实际响应计入预算。
+  所报预算使用当前有效观测和本次响应前累计入账的开销。本次响应写入同一账本，计入下次预算。
   预算不足以返回详细总览或报告时，返回精简诊断，完整清单留在冻结目录。
 - `tiers --preflight <目录> --tiers-file <JSON>` 接收绑定 `preflight_hash` 的
   `tiers` 对象。三档各含 `unit_reads` 和 `material_entries`。
@@ -22,8 +23,15 @@
   `user_text` 与 `add/remove`。同读法的坐标交叠会合并。删除用 item_id 整项删除，
   或附准确读法和范围做局部扣除。入口变更需新预检。结果绑定范围、各来源哈希、预算和用户原话。
 
-未处理完整候选时，`partial_acceptance` 必须绑定当前预检哈希与完整的
-`unprocessed_pages`，附原话与定位。最终选择所需的信息来自已交付并声明处理的页。
+已知来源无法扫描时，`unavailable_sources` 保留路径、原因和事务阻塞状态。即使确认了全部现有页，
+状态仍不能为 complete。未处理完整候选时，`partial_acceptance` 必须绑定当前预检哈希、
+完整的 `unprocessed_pages` 及有缺口时按报告顺序列出的 `unscanned_roots`，附原话与定位。
+普通不可扫描来源可以按明确同意的部分范围继续，档位和计划保留缺口并标为 partial。来源事务状态
+无法确认时暂停依赖选择，恢复并重新预检后再选择。最终选择所需的信息来自已交付并声明处理的页。
+
+三档在可供选择前核对读项实际范围，包括合并后被较大范围覆盖的原始读项。材料登记里的
+`exact_text` 只有在源哈希、目标模型、读法与范围、明确计数方法及预检已核实的计数器 ID
+均匹配时才保留为精确成本。依据不足时按 unknown 交付，登记文件仍保留原记录。
 明确知情接受 unknown 时，`risk_acceptance` 绑定当前预检、scope_hash 及具体 unknown_items，
 附原话与定位。预算不足仍返回待决定。
 

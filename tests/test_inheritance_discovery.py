@@ -3,6 +3,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/context-scroll/scripts'))
@@ -215,3 +216,78 @@ class TestDiscovery(unittest.TestCase):
                 else:
                     self.assertEqual(page['status'], 'delivered_metadata')
                     self.assertGreaterEqual(page['budget']['added_upper'], actual + cost)
+
+    def test_status_uses_live_model_and_cumulative_ledger(self):
+        _, _, unit = self.entries[0]
+        q = request(self.projects[1], unit)
+        rollout = self.root / 'SYNTHETIC-rollout.jsonl'
+        q['profile']['transcript_path'] = str(rollout)
+        model = q['profile']['target_model']
+
+        def write_rollout(target):
+            now = datetime.now(timezone.utc).isoformat()
+            rows = [
+                dict(type='session_meta', payload=dict(id=D)),
+                dict(type='turn_context', payload=dict(turn_id='SYNTHETIC', model=target)),
+                dict(type='token_usage_record', payload=dict(turn_id='SYNTHETIC', root_turn_id='SYNTHETIC',
+                                                             model=target, usage=dict(total_tokens=12))),
+                dict(type='event_msg', timestamp=now, payload=dict(type='token_count',
+                     info=dict(last_token_usage=dict(total_tokens=12), model_context_window=999999))),
+            ]
+            rollout.write_text(''.join(json.dumps(row) + '\n' for row in rows), encoding='utf-8')
+
+        write_rollout(model)
+        report = create_preflight(q, self.output)
+        cursor = report['first_cursor']
+        while cursor:
+            page = read_metadata_page(self.output, cursor)
+            acknowledge_page(self.output, dict(preflight_hash=report['preflight_hash'], page_id=page['page_id'],
+                                               instruction_ref='SYNTHETIC:ack', processed=True))
+            cursor = page['next_cursor']
+        for _ in range(3):
+            read_metadata_page(self.output, None)
+        frozen = json.loads((self.output / 'preflight.json').read_bytes())['frozen']
+        progress = json.loads((self.output / 'progress.json').read_bytes())
+        booked = frozen['overview_cost'] + progress['report_costs']
+        booked += [cost for delivery in progress['deliveries'] for cost in delivery['costs']]
+        status = preflight_status(self.output)
+        self.assertEqual(status['status'], 'complete')
+        with self.subTest(case='cumulative'):
+            self.assertGreaterEqual(status['budget']['added_upper'], sum(cost['upper'] for cost in booked))
+        write_rollout('SYNTHETIC changed model')
+        with self.subTest(case='model changed'):
+            changed = preflight_status(self.output)
+            self.assertNotEqual(changed['status'], 'complete')
+            self.assertEqual(changed['budget']['status'], 'unknown')
+            self.assertNotEqual(changed['budget']['basis']['context']['freshness'], 'fresh')
+
+    def test_material_exact_estimates_require_source_and_counter_binding(self):
+        data, path, unit = self.entries[0]
+        q = request(self.projects[1], unit, page_max_bytes=100_000)
+        profile = q['profile']
+        profile.update(tokenizer_verified=True, tokenizer_id='SYNTHETIC counter')
+        card = material(self.projects[0], 'M01', 'v1', 'one\ntwo\n')
+        valid = dict(kind='exact_text', lower=2, upper=2, source_sha256=card['sha256'],
+                     target_model=profile['target_model'], counter_id=profile['tokenizer_id'],
+                     method='SYNTHETIC counter proof', read_option=dict(mode='text', range=dict(kind='full')))
+        card['cost_estimates'] = [valid, dict(kind='exact_text', lower=0, upper=0),
+                                  dict(valid, source_sha256='0' * 64), dict(valid, target_model='other'),
+                                  dict(valid, counter_id='other'), dict(valid, read_option=dict(mode='text')),
+                                  dict(kind='unknown', lower=None, upper=None)]
+        data['materials'].append(card)
+        original = encode(data)
+        path.write_bytes(original)
+        cursor = create_preflight(q, self.output)['first_cursor']
+        cards = []
+        while cursor:
+            page = read_metadata_page(self.output, cursor)
+            cards.extend(page['materials'])
+            cursor = page['next_cursor']
+        self.assertEqual(len(cards), 1)
+        item = cards[0]
+        for displayed in (item, item['registrations'][0]):
+            estimates = displayed['cost_estimates']
+            self.assertEqual(estimates[0], valid)
+            self.assertTrue(all(cost['kind'] == 'unknown' and cost['lower'] is None and cost['upper'] is None
+                                for cost in estimates[1:]))
+        self.assertEqual(path.read_bytes(), original)

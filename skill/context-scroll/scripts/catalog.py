@@ -330,7 +330,7 @@ def catalog_snapshot(project):
     import json
 
     project = Path(project).resolve()
-    _assert_catalog_readable(project)
+    _check_catalog_transactions(project)
     archive = project / '上下文维护'
     path = archive / '.状态/catalog.json'
     check(path.resolve() == path and path.is_file(), f'Unavailable registered catalog: {path}')
@@ -345,10 +345,22 @@ def catalog_snapshot(project):
         record = obj(json.loads(baseline.read_bytes()), 'project baseline')
         check(record.get('catalog_sha256') == sha and record.get('revision') == value['revision'],
               f'Catalog baseline mismatch: {project}')
-    _assert_catalog_readable(project)
+    _check_catalog_transactions(project)
     check(sha256(path.read_bytes()).hexdigest() == sha, 'Catalog changed during discovery')
     return value, dict(project_id=value['project_id'], root=str(project), catalog_path=str(path),
                        revision=value['revision'], sha256=sha, baseline_present=baseline.exists())
+
+
+class CatalogTransactionUnavailable(ValueError):
+    pass
+
+
+def _check_catalog_transactions(project):
+    from store import StoreError
+    try:
+        _assert_catalog_readable(project)
+    except (OSError, ValueError, StoreError, KeyError, TypeError) as exc:
+        raise CatalogTransactionUnavailable(f'Catalog transaction visibility unresolved: {exc}') from exc
 
 
 def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
@@ -377,7 +389,8 @@ def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
         except (OSError, ValueError, StoreError, KeyError, TypeError) as exc:
             if required:
                 raise ValueError(f'Entry catalog unavailable: {exc}') from exc
-            warnings.append({'kind': 'unavailable_project', 'root': str(project), 'reason': str(exc)})
+            warnings.append(dict(kind='unavailable_project', root=str(project), reason=str(exc),
+                                 transaction_blocked=isinstance(exc, CatalogTransactionUnavailable)))
             continue
         pid = value['project_id']
         check(pid not in projects, f'Project ID has conflicting roots: {pid}')

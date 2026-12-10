@@ -1,11 +1,12 @@
+import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/context-scroll/scripts'))
-from inheritance import Conflict, acknowledge_page, create_preflight, read_metadata_page, save_tiers, select_scope
-from s2_fixture import A, material, put, read, request
+from inheritance import Conflict, acknowledge_page, create_preflight, preflight_status, read_metadata_page, save_tiers, select_scope
+from s2_fixture import A, B, edge, material, put, read, request
 from store import encode
 
 
@@ -161,3 +162,62 @@ class TestSelection(unittest.TestCase):
         result = self.select(tiers, add=[read('p1:unit-p1', 'lines', start=99, end=100)])
         self.assertEqual(result['status'], 'needs_decision')
         self.assertIn('Cannot locate exact reading scope', result['reason'])
+
+    def test_unscanned_registered_root_requires_exact_partial_scope(self):
+        for pending in (False, True):
+            with self.subTest(pending=pending):
+                other = self.root / f'other-{pending}'
+                dependency, _, unit = put(other, 'p2', B)
+                catalog = self.root / 'source/上下文维护/.状态/catalog.json'
+                entry = json.loads(catalog.read_bytes())
+                entry['edges'].clear()
+                entry['known_projects'].clear()
+                edge(dependency, entry, 1)
+                catalog.write_bytes(encode(entry))
+                if pending:
+                    marker = unit.parent / '.继承/transactions' / ('i-' + '1' * 32) / 'started.json'
+                    marker.parent.mkdir(parents=True)
+                    marker.write_bytes(b'{}')
+                else:
+                    (other / '上下文维护/.状态/catalog.json').unlink()
+                site = self.root / f'gap-{pending}'
+                overview = create_preflight(self.q, site)
+                cursor = overview['first_cursor']
+                while cursor:
+                    page = read_metadata_page(site, cursor)
+                    acknowledge_page(site, dict(preflight_hash=overview['preflight_hash'], page_id=page['page_id'],
+                                               instruction_ref='SYNTHETIC:processed', processed=True))
+                    cursor = page['next_cursor']
+                status = preflight_status(site)
+                self.assertNotEqual(status['status'], 'complete')
+                self.assertEqual(status['unavailable_sources'][0]['root'], str(other))
+                proposal = dict(preflight_hash=overview['preflight_hash'], tiers=self.tiers)
+                with self.assertRaises(Conflict):
+                    save_tiers(site, proposal)
+                approval = dict(preflight_hash=overview['preflight_hash'], unprocessed_pages=[],
+                                unscanned_roots=[str(other)], instruction_ref='SYNTHETIC:partial',
+                                user_text='SYNTHETIC only scanned sources')
+                if pending:
+                    with self.assertRaisesRegex(Conflict, 'transaction'):
+                        save_tiers(site, dict(proposal, partial_acceptance=approval))
+                    marker.unlink()
+                    self.assertEqual(preflight_status(site)['status'], 'stale')
+                else:
+                    with self.assertRaisesRegex(ValueError, 'current omissions'):
+                        save_tiers(site, dict(proposal, partial_acceptance=dict(approval, unscanned_roots=[])))
+                    tiers = save_tiers(site, dict(proposal, partial_acceptance=approval))
+                    chosen = select_scope(site, dict(preflight_hash=overview['preflight_hash'],
+                        tiers_hash=tiers['tiers_hash'], tier='recommended', instruction_ref='SYNTHETIC:select',
+                        user_text='SYNTHETIC recommended'), self.q['context'])
+                    self.assertEqual(chosen['status'], 'planned')
+                    self.assertTrue(chosen['partial'])
+                    self.assertEqual(chosen['unavailable_sources'], status['unavailable_sources'])
+
+    def test_tiers_refuse_out_of_bounds_even_under_full_read(self):
+        for tier in self.tiers.values():
+            tier['material_entries'].append(dict(read('material:M01:v1'), decision='read',
+                                                 reason='SYNTHETIC full'))
+            tier['material_entries'][0]['read_option']['range']['end'] = 777
+        with self.assertRaisesRegex(Conflict, 'Cannot locate exact reading scope'):
+            self.save()
+        self.assertFalse((self.output / 'tiers.json').exists())
