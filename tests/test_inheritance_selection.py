@@ -54,6 +54,17 @@ class TestSelection(unittest.TestCase):
         self.assertEqual(chosen['content_reads'], 0)
         self.assertEqual(self.select(tiers, remove=[{'item_id': 'material:M01:v1'}])['selected_ids'], ['p1:unit-p1'])
 
+    def test_final_budget_recalculates_changed_range_from_source(self):
+        tiers = self.save()
+        for end in (2, 4):
+            with self.subTest(end=end):
+                additions = [] if end == 2 else [read('material:M01:v1', 'lines', start=2, end=end)]
+                plan = self.select(tiers, add=additions)
+                cost = next(c for c in plan['costs'] if c['item_id'].startswith('material:M01:v1:'))
+                expected = (self.root / 'M01v1.txt').read_bytes().splitlines(keepends=True)[:end]
+                self.assertEqual(cost['upper'], sum(map(len, expected)))
+                self.assertEqual(cost['read_option']['range'], {'kind': 'lines', 'start': 1, 'end': end})
+
     def test_overlap_subtraction_and_bad_entry_removal(self):
         tiers = self.save()
         chosen = self.select(tiers, add=[read('material:M01:v1', 'lines', start=2, end=4)])

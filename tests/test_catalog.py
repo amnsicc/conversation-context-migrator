@@ -5,6 +5,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/context-scroll/scripts'))
 from catalog import chat_key, empty_chat, validate_catalog, render_directories
+from s2_fixture import material as make_material
+from store import Store
+from tempfile import TemporaryDirectory
 
 A = '00000000-0000-4000-8000-000000000001'
 B = '00000000-0000-4000-8000-000000000002'
@@ -12,6 +15,20 @@ D = '00000000-0000-4000-8000-000000000003'
 
 
 class CatalogTests(unittest.TestCase):
+    def test_new_distill_metadata_drops_input_costs(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = Store(str(root), A)
+            card = make_material(root, 'M01', 'v1', 'SYNTHETIC text')
+            card['cost_estimates'] = [dict(kind='estimated', lower=0, upper=100)]
+            meta = dict(chat=dict(title='SYNTHETIC', summary=None, tags=[], keywords=[]),
+                        stage=dict(summary=None, tags=[]), handover=dict(summary=None, tags=[]),
+                        materials=[card], material_ids=['M01'], topic_handling=[],
+                        source_refs=['SYNTHETIC source'])
+            checked = store.validate_metadata(meta)
+            self.assertNotIn('cost_estimates', checked['materials'][0])
+            self.assertIn('cost_estimates', card)
+
     def fixture(self):
         ca, cb, cd = [empty_chat('p1', t, 'SYNTHETIC') for t in (A, B, D)]
         return dict(schema_version='inheritance-1', revision=1, project_id='p1',

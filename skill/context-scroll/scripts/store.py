@@ -861,7 +861,7 @@ class Store:
             require(catalog.strings(meta.get('source_refs'), 'source_refs'), 'Metadata needs source references')
         except ValueError as exc:
             raise StoreError(str(exc), 2) from exc
-        return meta
+        return dict(meta, materials=[catalog.material_metadata(material) for material in meta['materials']])
 
     def chat_entry(self, value, updated):
         key = catalog.chat_key(value['project_id'], self.thread)

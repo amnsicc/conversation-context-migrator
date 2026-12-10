@@ -121,16 +121,11 @@ def validate_material(value):
     check(validity['status'] == 'unknown' or references, 'Material validity requires source references')
     for option in array(m.get('read_options'), 'read_options'):
         obj(option, 'read option')
-    for estimate in array(m.get('cost_estimates'), 'cost_estimates'):
-        obj(estimate, 'cost estimate')
-        check(estimate.get('kind') in ('exact_text', 'estimated', 'unknown'), 'Invalid estimate kind')
-        for bound in ('lower', 'upper'):
-            check(bound in estimate, 'Missing estimate bound')
-            if estimate[bound] is not None:
-                integer(estimate[bound], bound)
-        lo, hi = estimate['lower'], estimate['upper']
-        check(lo is None or hi is None or lo <= hi, 'Inverted cost bounds')
     return m
+
+
+def material_metadata(material):
+    return {key: value for key, value in material.items() if key != 'cost_estimates'}
 
 
 def unit(value, thread, number=None):
@@ -424,7 +419,8 @@ def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
             location = (project / '上下文维护' / material['saved_path']
                         if material['saved_path'] else Path(material['source_path']))
             record = materials.get(key)
-            fields = {k: v for k, v in material.items() if k != 'saved_path'}
+            registered = material_metadata(material)
+            fields = {k: v for k, v in registered.items() if k != 'saved_path'}
             if record is None:
                 materials[key] = dict(fields, item_id='material:' + ':'.join(key), registrations=[],
                                       source_path=str(location), available=location.is_file())
@@ -432,7 +428,7 @@ def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
             elif record['sha256'] != material['sha256']:
                 raise ValueError(f'Material version identity conflict: {key}')
             available = location.is_file() and (not material['saved_path'] or location.resolve() == location)
-            record['registrations'].append(dict(material, project_id=pid, read_path=str(location), available=available))
+            record['registrations'].append(dict(registered, project_id=pid, read_path=str(location), available=available))
             if len(record['registrations']) == 1 or not record['available'] and available:
                 record.update(source_path=str(location), available=available, archive_managed=bool(material['saved_path']))
         for edge in value['edges']:
