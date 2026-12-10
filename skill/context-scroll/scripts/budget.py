@@ -18,14 +18,14 @@ def estimate(profile, option=None, source_sha256=None, bounds=None, method=None,
                 read_option=option, method=method, assumptions=[], reason=reason)
 
 
-def estimate_text(text, counter, profile):
+def estimate_text(text, counter, profile, *, extraction=None):
     result = estimate(profile, profile.get('read_option'), profile.get('source_sha256'),
                       reason='Verified tokenizer mapping or counter is unavailable')
     if counter is None or profile.get('tokenizer_verified') is not True or not all(
             isinstance(profile.get(k), str) and profile[k].strip() for k in ('target_model', 'tokenizer_id')):
         return result
     import re
-    from readers import normalize_range
+    from readers import matches_text_scope, normalize_range
     source_hash = profile.get('source_sha256')
     option = profile.get('read_option')
     if not isinstance(source_hash, str) or not re.fullmatch(r'[a-f0-9]{64}', source_hash):
@@ -36,12 +36,21 @@ def estimate_text(text, counter, profile):
         normalize_range(option.get('range'))
     except ValueError:
         return dict(result, reason='Exact counts need a bound reading mode and range')
+    evidence = None
+    if extraction is not None:
+        evidence = extraction.get('range_evidence')
+        if (extraction.get('status') != 'ok' or extraction.get('text') != text
+                or not matches_text_scope(evidence, source_hash, option)):
+            return dict(result, reason='Extracted text or range does not match the requested count')
     value = counter(text)
     if not _count(value):
         raise ValueError('Counter must return a nonnegative integer')
-    return dict(result, kind='exact_text', lower=value, upper=value, counter_id=profile['tokenizer_id'],
-                method=profile.get('text_counter_method') or 'verified adapter',
-                assumptions=['Counts extracted text only; wrapper is separate'], reason=None)
+    result = dict(result, kind='exact_text', lower=value, upper=value, counter_id=profile['tokenizer_id'],
+                  method=profile.get('text_counter_method') or 'verified adapter',
+                  assumptions=['Counts extracted text only; wrapper is separate'], reason=None)
+    if evidence is not None:
+        result['range_evidence'] = evidence
+    return result
 
 
 def estimate_media(metadata, read_option, profile):

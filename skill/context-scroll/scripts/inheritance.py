@@ -11,7 +11,7 @@ from uuid import uuid4
 from budget import age_seconds, assess_budget, estimate, observe_context
 from catalog import (CatalogTransactionUnavailable, array, catalog_snapshot, chat_key, check, discover_catalogs, integer, match, obj,
                      SHA, string)
-from readers import normalize_range
+from readers import matches_text_scope, normalize_range
 from store import Store, StoreError, digest, encode, lock_file
 
 
@@ -67,34 +67,47 @@ def _unavailable_sources(discovery):
     return [warning for warning in discovery['warnings'] if warning['kind'] == 'unavailable_project']
 
 
+def _material_cost(cost, material, profile):
+    if cost['kind'] == 'unknown':
+        return dict(cost, lower=None, upper=None)
+    unknown = estimate(profile, source_sha256=material['sha256'],
+                       reason='Registered cost lacks matching source, model, read option, method or bounds')
+    method = cost.get('method')
+    counter = cost.get('counter_id')
+    if (not material['sha256'] or cost.get('source_sha256') != material['sha256']
+            or cost.get('version_id', material['version_id']) != material['version_id']
+            or cost.get('target_model') != profile['target_model']
+            or not isinstance(method, str) or not method.strip()
+            or cost['lower'] is None or cost['upper'] is None):
+        return unknown
+    try:
+        item = dict(item_id=material['item_id'], read_option=cost.get('read_option'))
+        option = _item_option(item, {material['item_id']: material})['read_option']
+        if option['mode'] == 'transcript':
+            integer(option.get('subtitle_stream'), 'subtitle stream')
+        if option['mode'] == 'sampled_frames':
+            step = option.get('sample_step_seconds')
+            check(type(step) in (int, float) and 0 < step < float('inf'), 'Missing video sampling interval')
+    except ValueError:
+        return unknown
+    evidence = cost.get('range_evidence')
+    if cost['kind'] == 'exact_text':
+        if (profile.get('tokenizer_verified') is True and isinstance(counter, str) and counter.strip()
+                and counter == profile.get('tokenizer_id') and cost['lower'] == cost['upper']
+                and matches_text_scope(evidence, material['sha256'], option)):
+            return cost
+        return dict(unknown, reason='Registered exact text cost lacks a matching verified counter or extraction scope')
+    assumptions = cost.get('assumptions')
+    if (isinstance(assumptions, list) and assumptions
+            and all(isinstance(item, str) and item.strip() for item in assumptions)
+            and (counter is None or isinstance(counter, str) and counter.strip() and counter == profile.get('tokenizer_id'))
+            and (evidence is None or matches_text_scope(evidence, material['sha256'], option))):
+        return cost
+    return dict(unknown, reason='Registered estimated cost lacks matching calculation assumptions or scope evidence')
+
+
 def _material_costs(material, profile):
-    results = []
-    for cost in material['cost_estimates']:
-        kind = cost['kind']
-        if kind == 'exact_text':
-            try:
-                row = _item_option(dict(item_id=material['item_id'], read_option=cost.get('read_option')),
-                                   {material['item_id']: material})
-                option = row['read_option']
-                text_mode = (option['mode'] == 'text' or option['mode'] == 'transcript'
-                             and type(option.get('subtitle_stream')) is int and option['subtitle_stream'] >= 0)
-            except ValueError:
-                text_mode = False
-            if (text_mode and material['sha256'] and cost.get('source_sha256') == material['sha256']
-                    and cost.get('version_id', material['version_id']) == material['version_id']
-                    and cost.get('target_model') == profile['target_model']
-                    and profile.get('tokenizer_verified') is True
-                    and all(isinstance(cost.get(key), str) and cost[key].strip() for key in ('counter_id', 'method'))
-                    and cost['counter_id'] == profile.get('tokenizer_id')
-                    and cost['lower'] is not None and cost['lower'] == cost['upper']):
-                results.append(cost)
-                continue
-            cost = estimate(profile, source_sha256=material['sha256'],
-                            reason='Registered exact text cost has no matching version, model, read option or verified counter')
-        elif kind == 'unknown':
-            cost = dict(cost, lower=None, upper=None)
-        results.append(cost)
-    return results
+    return [_material_cost(cost, material, profile) for cost in material['cost_estimates']]
 
 
 def _candidate_cost_cards(discovery):
@@ -289,7 +302,7 @@ def create_preflight(request, output_dir):
     del overview['preflight_hash']
     reported.pop('preflight_hash', None)
     frozen = dict(request=request, discovery=discovery, overview=overview, overview_cost=overview_cost, pages=pages,
-                  candidate_cost_bindings=1)
+                  candidate_cost_bindings=2)
     checksum = digest(encode(frozen))
     root = Path(output_dir)
     root.mkdir(parents=True, exist_ok=False)
@@ -308,7 +321,7 @@ def _load(root):
 
 
 def _fresh(frozen):
-    if not frozen.get('candidate_cost_bindings'):
+    if frozen.get('candidate_cost_bindings') != 2:
         profile = frozen['request']['profile']
         if any(card['cost_estimates'] != _material_costs(material, profile)
                for card, material in _candidate_cost_cards(frozen['discovery'])):
@@ -712,7 +725,8 @@ def _reading_estimate(read, item, request):
             raise Conflict('Cannot locate exact reading scope: ' + item['item_id'] + ': ' + found.get('reason', 'source changed'))
         # A caller may supply a verified offline counter through budget.estimate_text.
         # The JSON workflow never fetches tokenizer data.
-        result = estimate_text(found['text'], None, dict(profile, read_option=option, source_sha256=sha))
+        result = estimate_text(found['text'], None, dict(profile, read_option=option, source_sha256=sha),
+                               extraction=found)
         if result['kind'] == 'unknown' and profile.get('text_byte_bound_basis'):
             result = estimate(profile, option, sha, (0, len(found['text'].encode('utf-8'))), 'UTF-8 byte upper bound')
             result['assumptions'] = [profile['text_byte_bound_basis']]

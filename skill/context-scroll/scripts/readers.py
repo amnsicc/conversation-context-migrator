@@ -63,14 +63,14 @@ def _section(lines, heading_path):
 
 
 def _slice(text, span):
-    if span['kind'] == 'full':
-        return text, span
     lines = text.splitlines(keepends=True)
+    if span['kind'] == 'full':
+        return text, span, len(lines)
     if span['kind'] == 'section':
         span = _section(lines, span['heading_path'])
     if span['kind'] != 'lines' or span['end'] > len(lines):
         raise Unsupported('Requested lines are outside supported source')
-    return ''.join(lines[span['start'] - 1:span['end']]), span
+    return ''.join(lines[span['start'] - 1:span['end']]), span, len(lines)
 
 
 def _docx(data):
@@ -136,27 +136,58 @@ def extract_text(source, read_option):
     sha = None
     try:
         span = normalize_range(read_option.get('range', {'kind': 'full'}))
-        if read_option.get('mode', 'text') not in ('text', 'transcript'):
+        mode = read_option.get('mode', 'text')
+        if mode not in ('text', 'transcript'):
             raise Unsupported('Requested mode does not extract text')
+        requested = dict(read_option, mode=mode, range=span)
         data = source.read_bytes()
         sha = hashlib.sha256(data).hexdigest()
         suffix = source.suffix.lower()
         details = {}
         if suffix == '.pdf':
             text, details = _pdf(data, span)
+            extractor, extent = 'pypdf', details['page_count']
         elif suffix == '.docx':
-            text, span = _slice(_docx(data), span)
+            text, span, extent = _slice(_docx(data), span)
+            extractor = 'ooxml'
             details = {'extractor': 'ooxml', 'coverage': 'main document paragraphs and table cells',
                        'excluded': ['headers', 'footers', 'footnotes', 'embedded media']}
         else:
             text = data.decode('utf-8-sig')
             if '\x00' in text:
                 raise Unsupported('Binary or non-UTF-8 text')
-            text, span = _slice(text, span)
+            text, span, extent = _slice(text, span)
+            extractor = 'utf8'
+        evidence = dict(schema_version='text-scope-1', source_sha256=sha, read_option=requested,
+                        actual_range=span, extractor=extractor, extent=extent)
         return dict(status='ok', text=text, source_sha256=sha, actual_range=span,
-                    read_option=read_option, **details)
+                    read_option=read_option, range_evidence=evidence, **details)
     except (ValueError, KeyError, TypeError, AttributeError, OSError, BadZipFile, ET.ParseError, RuntimeError) as exc:
         return dict(status='unavailable', reason=str(exc), source_sha256=sha, read_option=read_option)
+
+
+def matches_text_scope(evidence, source_sha256, read_option):
+    """Check a recorded extraction scope without opening the source."""
+    if (not isinstance(evidence, dict) or evidence.get('schema_version') != 'text-scope-1'
+            or evidence.get('source_sha256') != source_sha256 or evidence.get('read_option') != read_option
+            or not isinstance(read_option, dict) or read_option.get('mode') != 'text'):
+        return False
+    extent = evidence.get('extent')
+    if type(extent) is not int or extent < 0:
+        return False
+    extractor = evidence.get('extractor')
+    if extractor not in ('utf8', 'ooxml', 'pypdf'):
+        return False
+    try:
+        requested = normalize_range(read_option.get('range'))
+        actual = normalize_range(evidence.get('actual_range'))
+    except ValueError:
+        return False
+    if requested['kind'] == 'full':
+        return actual == requested and (extractor != 'pypdf' or extent > 0)
+    coordinates = 'pages' if extractor == 'pypdf' else 'lines'
+    return (actual['kind'] == coordinates and actual['end'] <= extent
+            and (actual == requested or requested['kind'] == 'section' and coordinates == 'lines'))
 
 
 def _dimensions(data):

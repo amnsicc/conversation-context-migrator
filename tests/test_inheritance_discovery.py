@@ -5,11 +5,14 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'skill/context-scroll/scripts'))
+from budget import estimate_text
 from catalog import discover_catalogs, empty_chat
 from inheritance import Conflict, acknowledge_page, create_preflight, preflight_status, read_metadata_page
-from store import encode
+from readers import extract_text
+from store import digest, encode
 from s2_fixture import A, B, C, D, edge, material, put, request
 
 
@@ -267,9 +270,13 @@ class TestDiscovery(unittest.TestCase):
         profile = q['profile']
         profile.update(tokenizer_verified=True, tokenizer_id='SYNTHETIC counter')
         card = material(self.projects[0], 'M01', 'v1', 'one\ntwo\n')
+        option = dict(mode='text', range=dict(kind='full'))
         valid = dict(kind='exact_text', lower=2, upper=2, source_sha256=card['sha256'],
                      target_model=profile['target_model'], counter_id=profile['tokenizer_id'],
-                     method='SYNTHETIC counter proof', read_option=dict(mode='text', range=dict(kind='full')))
+                     method='SYNTHETIC counter proof', read_option=option,
+                     range_evidence=dict(schema_version='text-scope-1', source_sha256=card['sha256'],
+                                         read_option=option, actual_range=option['range'],
+                                         extractor='utf8', extent=2))
         card['cost_estimates'] = [valid, dict(kind='exact_text', lower=0, upper=0),
                                   dict(valid, source_sha256='0' * 64), dict(valid, target_model='other'),
                                   dict(valid, counter_id='other'), dict(valid, read_option=dict(mode='text')),
@@ -291,3 +298,70 @@ class TestDiscovery(unittest.TestCase):
             self.assertTrue(all(cost['kind'] == 'unknown' and cost['lower'] is None and cost['upper'] is None
                                 for cost in estimates[1:]))
         self.assertEqual(path.read_bytes(), original)
+
+    def test_bounded_material_costs_use_evidence_at_both_registration_levels(self):
+        first, path, unit = self.entries[0]
+        second, other_path, _ = self.entries[1]
+        q = request(self.projects[2], unit, project_roots=[str(self.projects[1])], page_max_bytes=100_000)
+        profile = q['profile']
+        profile.update(tokenizer_verified=True, tokenizer_id='SYNTHETIC counter')
+        card = material(self.projects[0], 'M01', 'v1', 'one\ntwo\nthree\nfour\nfive\n')
+        option = dict(mode='text', range=dict(kind='lines', start=1, end=5))
+        binding = dict(source_sha256=card['sha256'], version_id=card['version_id'],
+                       target_model=profile['target_model'], read_option=option)
+        extraction = extract_text(card['source_path'], option)
+        exact = estimate_text(extraction['text'], lambda text: len(text.splitlines()),
+                              dict(profile, **binding), extraction=extraction)
+        exact['version_id'] = card['version_id']
+        self.assertEqual((exact['kind'], exact['upper']), ('exact_text', 5))
+        evidence = exact['range_evidence']
+        estimated = dict(binding, kind='estimated', lower=0, upper=25, method='UTF-8 byte upper bound',
+                         assumptions=['SYNTHETIC explicit byte bound for target model'])
+        excess = dict(mode='text', range=dict(kind='lines', start=1, end=813))
+        card['cost_estimates'] = [
+            exact, estimated, dict(kind='estimated', lower=0, upper=0),
+            dict(estimated, assumptions=[]), dict(estimated, method=''),
+            dict(estimated, source_sha256='0' * 64), dict(estimated, target_model='other'),
+            dict(estimated, read_option=dict(mode='text')),
+            dict(exact, read_option=excess), dict(exact, range_evidence=None),
+            dict(exact, read_option=excess,
+                 range_evidence=dict(evidence, read_option=excess, actual_range=excess['range'])),
+        ]
+        for data, catalog_path in ((first, path), (second, other_path)):
+            data['materials'].append(card)
+            catalog_path.write_bytes(encode(data))
+        old_catalogs = {p: p.read_bytes() for p in (path, other_path)}
+        real_open = Path.open
+
+        def metadata_only(file, *args, **kwargs):
+            self.assertNotIn(str(file), {card['source_path'], str(unit)}, 'Preflight opened source content')
+            return real_open(file, *args, **kwargs)
+
+        with patch.object(Path, 'open', metadata_only):
+            cursor = create_preflight(q, self.output)['first_cursor']
+            delivered = []
+            while cursor:
+                page = read_metadata_page(self.output, cursor)
+                delivered.extend(page['materials'])
+                cursor = page['next_cursor']
+        self.assertEqual(len(delivered), 1)
+        item = delivered[0]
+        self.assertEqual(len(item['registrations']), 2)
+        for shown in (item, *item['registrations']):
+            self.assertEqual(shown['cost_estimates'][:2], [exact, estimated])
+            for index, cost in enumerate(shown['cost_estimates'][2:], 2):
+                with self.subTest(registration=shown.get('project_id'), index=index):
+                    self.assertEqual((cost['kind'], cost['lower'], cost['upper']), ('unknown', None, None))
+        self.assertEqual({p: p.read_bytes() for p in old_catalogs}, old_catalogs)
+
+        legacy = self.root / 'r6-preflight'
+        create_preflight(q, legacy)
+        path = legacy / 'preflight.json'
+        stored = json.loads(path.read_bytes())
+        frozen = stored['frozen']
+        frozen['candidate_cost_bindings'] = 1
+        frozen['discovery']['materials'][0]['cost_estimates'] = card['cost_estimates']
+        stored['preflight_hash'] = digest(encode(frozen))
+        path.write_bytes(encode(stored))
+        with self.assertRaisesRegex(Conflict, 'create a new preflight'):
+            read_metadata_page(legacy, None)
