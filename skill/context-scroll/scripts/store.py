@@ -538,6 +538,7 @@ class Store:
 
     def assign_distillation(self, s, coverage):
         require(coverage.get('unit_model') == 'incremental_v1', 'Unknown unit model')
+        self.check_source_coverage(coverage)
         if coverage.get('mode') == 'bootstrap':
             self.validate_bootstrap_coverage(coverage)
         require('stage_key' not in coverage and 'replace_batch' not in coverage,
@@ -567,6 +568,15 @@ class Store:
         require(coverage.get('host_thread', self.thread) == self.thread, 'Coverage host mismatch', 3)
         return {'number': number + 1, 'previous_unit_id': previous, 'previous_anchor': anchor,
                 'target': f'蒸馏单元/蒸馏-{number + 1:03d}.md'}
+
+    def check_source_coverage(self, coverage):
+        if not any(k in coverage for k in ('source_thread', 'source_id', 'coverage_report')):
+            return
+        try:
+            from conversation_history import verify_incremental
+            verify_incremental(coverage, self.thread)
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            raise StoreError('Invalid source coverage: ' + str(exc), 3) from exc
 
     def stage_number(self, s):
         published = next((p for p in s['publications'] if p['batch_id'] == s['batch_id']), None)
@@ -1136,6 +1146,8 @@ class Store:
                 'Supporting reviewers must be distinct, with at most two supporting roles', 3)
 
     def ready(self, s):
+        if s.get('unit_model'):
+            self.check_source_coverage(s['coverage'])
         snap = self.verify_candidate(s)
         self.passing_reviews(s)
         require(s['approval'] is not None, 'User approval required', 3)
@@ -1488,7 +1500,7 @@ class Store:
         if kind == 'full':
             require(set(span) == {'kind'}, 'Invalid full range')
         else:
-            require(kind in ('lines', 'pages') and set(span) == {'kind', 'start', 'end'},
+            require(kind in ('lines', 'pages', 'frames') and set(span) == {'kind', 'start', 'end'},
                     'Read range must have explicit coordinates')
             start = catalog.integer(span['start'], 'range start', 1)
             require(catalog.integer(span['end'], 'range end', 1) >= start, 'Inverted read range')
@@ -1501,8 +1513,12 @@ class Store:
             catalog.match(receipt.get(name), catalog.SHA, name)
         actual = self.inheritance_range(receipt.get('actual_range'))
         mode = receipt.get('read_mode')
-        require(mode in ('direct_text', 'direct_image', 'delegate_summary'), 'Expected an actual content delivery')
-        require(actual['kind'] in ('full', 'lines') and (mode != 'direct_image' or actual['kind'] == 'full'),
+        require(mode in ('direct_text', 'direct_image', 'delegate_summary', 'page_images', 'sampled_frames'),
+                'Expected an actual content delivery')
+        adapter = receipt.get('read_option')
+        require(adapter is not None or mode not in ('page_images', 'sampled_frames'), 'Missing tool read option')
+        require((actual['kind'] in ('full', 'lines') or adapter is not None)
+                and (mode != 'direct_image' or actual['kind'] == 'full'),
                 'This delivery mode and range need a verified extraction adapter', 3)
         reference = Path(catalog.absolute(receipt.get('delivery_ref'), 'delivery_ref'))
         require(reference.is_file(), 'Delivery evidence file missing', 3)
@@ -1541,8 +1557,9 @@ class Store:
                 expected_hash = unit['sha256']
         else:
             version = catalog.obj(material_version, 'material version')
+            associated = {u['unit_id'] for u in entry['distill_units'] + ([entry['handover']] if entry['handover'] else [])}
             material = next((m for m in source_catalog['materials']
-                             if m['material_id'] in entry['material_ids'] and
+                             if (m['material_id'] in entry['material_ids'] or associated.intersection(m['unit_ids'])) and
                              (m['material_id'], m['version_id']) == (version.get('material_id'), version.get('version_id'))), None)
             require(material is not None, 'Unknown source material version', 3)
             if mode == 'direct_image':
@@ -1556,7 +1573,37 @@ class Store:
                 expected_hash == receipt['source_sha256'], 'Source version or path mismatch', 3)
         source_path = frozen_source or source_path
         require(source_path.is_file(), 'Delivery source missing', 3)
-        if mode == 'direct_text' or actual['kind'] == 'lines':
+        if adapter is not None:
+            from readers import extract_text, inspect_subtitle, inspect_pdf, inspect_media, normalize_range
+            require(normalize_range(adapter['range']) == actual and file_digest(source_path) == expected_hash,
+                    'Delivery source or scope changed', 3)
+            require(receipt.get('tool_ref') and receipt.get('confirmed_complete') is True,
+                    'Missing actual tool confirmation', 3)
+            if mode == 'direct_text':
+                require(adapter['mode'] in ('text', 'transcript'), 'Invalid text adapter')
+                extracted = (inspect_subtitle(source_path, adapter['subtitle_stream'], include_text=True)
+                             if adapter['mode'] == 'transcript' else extract_text(source_path, adapter))
+                require(extracted.get('status') == 'ok' and extracted['source_sha256'] == expected_hash
+                        and extracted['actual_range'] == actual and digest(extracted['text'].encode()) == receipt['delivered_hash'],
+                        'Delivered text hash does not match actual range', 3)
+            elif mode == 'page_images':
+                pdf = inspect_pdf(source_path)
+                require(adapter['mode'] == mode and actual['kind'] == 'pages' and pdf.get('status') == 'ok'
+                        and actual['end'] <= pdf['page_count'], 'Invalid page image scope', 3)
+            elif mode == 'sampled_frames':
+                media = inspect_media(source_path)
+                step = adapter.get('sample_step_seconds')
+                require(adapter['mode'] == mode and actual['kind'] == 'frames' and media.get('kind') == 'video'
+                        and type(step) in (int, float) and 0 < step <= media['duration_seconds']
+                        and (actual['end'] - 1) * step < media['duration_seconds'], 'Invalid frame scope', 3)
+            elif mode == 'delegate_summary':
+                require(adapter['mode'] == mode and actual['kind'] != 'frames', 'Invalid delegated scope')
+                if actual['kind'] != 'full':
+                    require(extract_text(source_path, dict(adapter, mode='text'))['status'] == 'ok',
+                            'Delegated range exceeds source', 3)
+            else:
+                require(adapter['mode'] == 'image', 'Invalid image adapter')
+        elif mode == 'direct_text' or actual['kind'] == 'lines':
             data = source_path.read_bytes()
             require(digest(data) == expected_hash, 'Source bytes changed after delivery', 3)
             text = data.decode('utf-8')
@@ -1574,7 +1621,7 @@ class Store:
                     'Delivered payload missing or changed', 3)
             if mode == 'direct_image':
                 require(receipt['delivered_hash'] == expected_hash, 'Delivered image differs from the bound source', 3)
-            else:
+            elif mode == 'delegate_summary':
                 delegated = catalog.obj(receipt.get('delegation'), 'delegated summary provenance')
                 for field in ('agent_id', 'summary_path', 'limitations'):
                     catalog.string(delegated.get(field), field)

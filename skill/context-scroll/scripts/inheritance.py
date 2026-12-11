@@ -12,7 +12,7 @@ from budget import age_seconds, assess_budget, estimate, observe_context
 from catalog import (CatalogTransactionUnavailable, array, catalog_snapshot, chat_key, check, discover_catalogs, integer, match, obj,
                      SHA, string, strings)
 from readers import normalize_range
-from store import Store, StoreError, digest, encode, lock_file
+from store import Store, StoreError, digest, encode, lock_file, now, file_digest
 
 
 class Conflict(ValueError):
@@ -267,14 +267,16 @@ def _load(root):
     return frozen, value['preflight_hash']
 
 
-def _fresh(frozen):
+def _fresh(frozen, progress=None):
     if any('cost_estimates' in material or any('cost_estimates' in row for row in material['registrations'])
            for material in frozen['discovery']['materials']):
         raise Conflict('Frozen candidates include registered costs; create a new preflight')
     try:
         for version in frozen['discovery']['source_versions']:
             _, current = catalog_snapshot(version['root'])
-            if current != version:
+            registered = (progress or {}).get('receiver_version')
+            if current != version and not (current == registered and
+                    Path(version['root']).resolve() == Path(frozen['request']['host_project']).resolve()):
                 raise Conflict('Source catalog version changed: ' + version['root'])
     except (OSError, ValueError, StoreError, KeyError, TypeError) as exc:
         raise Conflict('Preflight source unavailable or stale: ' + str(exc)) from exc
@@ -329,8 +331,17 @@ def _status(frozen, checksum, state, budget):
     result = dict(frozen['overview'], preflight_hash=checksum, delivered_pages=state['delivered'],
                   processed_pages=[p for p, r in state['acknowledgements'].items() if r['processed']],
                   unreturned_pages=[i for i in ids if i not in state['delivered']], body_reads=0, budget=budget)
+    reads = state.get('reads', {})
+    if reads:
+        result['read_progress'] = [dict(receipt_id=key, **row) for key, row in reads.items()]
+        result['content_reads'] = sum(row['status'] in ('confirmed', 'recorded') for row in reads.values())
+        result['events_recorded'] = sum(row['status'] == 'recorded' for row in reads.values())
+        result['body_reads'] = result['content_reads']
+        result['current_visibility'] = 'unknown'
+        result['pending_receipts'] = [key for key, row in reads.items()
+                                      if row['status'] not in ('recorded', 'superseded')]
     try:
-        _fresh(frozen)
+        _fresh(frozen, state)
     except Conflict as exc:
         return dict(result, status='stale', reason=str(exc))
     gaps = _unavailable_sources(frozen['discovery'])
@@ -834,7 +845,232 @@ def _select_scope(root, selection, context):
     response = _report(root, frozen, progress, result, 'select', context=observation)
     if response == result:
         _write(root / f'{result["selection_id"]}.selection.json', result)
+        progress['active_selection'] = result['selection_hash']
+        _write(root / 'progress.json', progress)
     return response
+
+
+def _selected(root, frozen, checksum, selection_id):
+    match(selection_id, r'[0-9a-f]{32}', 'selection id')
+    plan = _json(root / f'{selection_id}.selection.json')
+    request = frozen['request']
+    binding = {k: v for k, v in plan.items() if k != 'selection_hash'}
+    if (plan.get('selection_hash') != digest(encode(binding)) or plan.get('selection_id') != selection_id
+            or plan.get('preflight_hash') != checksum or plan.get('host_thread') != request['host_thread']
+            or plan.get('host_project') != request['host_project'] or plan.get('intent') != request['intent']
+            or plan.get('status') not in ('planned', 'planned_with_unknown_risk')):
+        raise Conflict('Unapproved or changed selection')
+    return plan
+
+
+def _read_source(frozen, item, context):
+    discovery = frozen['discovery']
+    if 'chat_key' in item:
+        key = item['chat_key']
+        identity = dict(source_unit_id=item['unit_id'])
+    else:
+        owners = set()
+        for reg in item['registrations']:
+            if reg['read_path'] != item['source_path']:
+                continue
+            for chat in discovery['chats']:
+                units = chat['distill_units'] + ([chat['handover']] if chat['handover'] else [])
+                if (chat['chat_key'].partition(':')[0] == reg['project_id'] and
+                        (reg['material_id'] in chat['material_ids'] or
+                         any(unit['unit_id'] in reg['unit_ids'] for unit in units))):
+                    owners.add(chat['chat_key'])
+        key = context.get('source_chat_key')
+        if key is None and len(owners) == 1:
+            key = next(iter(owners))
+        if key not in owners:
+            raise Conflict('Choose an unambiguous registered material source chat')
+        identity = dict(material_version=dict(material_id=item['material_id'], version_id=item['version_id']))
+    project = next(v['root'] for v in discovery['source_versions'] if v['project_id'] == key.partition(':')[0])
+    return dict(identity, source_chat_key=key, source_project_root=project,
+                source_path=item['source_path'], source_sha256=item['sha256'])
+
+
+def read_selected(preflight_dir, selection_id, item_id, context):
+    from readers import extract_text, inspect_subtitle
+    root = Path(preflight_dir).resolve()
+    context = obj(context, 'read context')
+    with lock_file(root / '.lock'):
+        frozen, checksum = _load(root)
+        state = _progress(root, checksum)
+        request = frozen['request']
+        plan = _selected(root, frozen, checksum, selection_id)
+        if (state.get('active_selection') != plan['selection_hash']
+                or context.get('selection_hash', plan['selection_hash']) != plan['selection_hash']
+                or context.get('thread_id') != request['host_thread']
+                or context.get('model') != request['profile']['target_model']):
+            raise Conflict('Selection replaced or current thread/model changed')
+        _fresh(frozen, state)
+        tiers = _json(root / 'tiers.json')
+        if digest(encode({k: v for k, v in tiers.items() if k != 'tiers_hash'})) != plan['tiers_hash']:
+            raise Conflict('Tier proposal changed')
+        done, omitted, partial = _processed(frozen, state, checksum, tiers.get('partial_acceptance'))
+        if (omitted != plan['unprocessed_pages'] or partial != plan['partial']
+                or item_id not in _visible(frozen, done) or context.get('intent', plan['intent']) != plan['intent']):
+            raise Conflict('Task or candidate scope changed')
+        candidates = [r for r in plan['resolved_items'] if r['item_id'] == item_id]
+        if 'read_option' in context:
+            candidates = [r for r in candidates if r['read_option'] == context['read_option']]
+        if len(candidates) != 1:
+            raise Conflict('Select one approved item and exact read option')
+        row = candidates[0]
+        option = row['read_option']
+        item = _index(frozen)[item_id]
+        if plan['versions'][item_id] != item['sha256']:
+            raise Conflict('Selected source version changed')
+        host = Store(request['host_project'], request['host_thread'])
+        host.require_inheritance_unpaused()
+        observation = _same_context(context, request)
+        if context.get('compacted') or observation.get('freshness') != 'fresh':
+            raise Conflict('Current observation required; reassess after compaction')
+        original_id = digest(encode([plan['selection_hash'], row]))
+        reads = state.setdefault('reads', {})
+        latest = state.setdefault('latest_read', {})
+        rid = latest.get(original_id, original_id)
+        previous_id = rid
+        if rid in reads and not context.get('retry_ref'):
+            return _report(root, frozen, state, dict(schema_version='read-1', status=reads[rid]['status'],
+                           receipt_file=str(root / (rid + '.receipt.json')), receipt_id=rid,
+                           current_visibility='unknown'), 'read', context=observation)
+        if rid in reads:
+            if reads[rid]['status'] in ('confirmed', 'recorded'):
+                raise Conflict('Already confirmed; retry registration or make a new selection')
+            rid = digest(encode([original_id, string(context['retry_ref'], 'retry instruction')]))
+            if rid in reads:
+                raise Conflict('Retry already issued')
+        source = _read_source(frozen, item, context)
+        cost = _reading_estimate(row, item, request)
+        selected_cost = next(c for c in plan['costs'] if c['item_id'] == f"{item_id}:{plan['resolved_items'].index(row)}")
+        if (cost['upper'] is None and (selected_cost['upper'] is not None or
+                plan['status'] != 'planned_with_unknown_risk')):
+            raise Conflict('Read cost changed to unknown; rebuild plan')
+        mode = option['mode']
+        direct = mode in ('text', 'transcript')
+        token = uuid4().hex
+        path = root / (rid + '.receipt.json')
+        ticket = dict(source, schema_version='read-ticket-1', receipt_id=rid, selection_id=selection_id,
+                      selection_hash=plan['selection_hash'], preflight_id=frozen['overview']['preflight_id'],
+                      read_option=option, item_id=item_id, end_token=token, issued_at=now())
+        response = dict(schema_version='read-1', receipt_file=str(path), receipt_id=rid, item_id=item_id,
+                        selection_hash=plan['selection_hash'], read_option=option, z_end_token=token)
+        if direct:
+            result = (extract_text(item['source_path'], option) if mode == 'text' else
+                      inspect_subtitle(item['source_path'], option['subtitle_stream'], include_text=True))
+            if (result.get('status') != 'ok' or result['source_sha256'] != item['sha256']
+                    or result['actual_range'] != option['range']):
+                raise Conflict('Cannot verify actual delivery range and version')
+            ticket['delivered_hash'] = digest(result['text'].encode())
+            response.update(status='awaiting_confirmation', text=result['text'], delivered_hash=ticket['delivered_hash'])
+        else:
+            response.update(status='tool_required', source=source, cost=cost)
+        _fresh(frozen, state)
+        prior = _delivered_costs(frozen, state)
+        if not direct:
+            prior = prior + [cost, _wrapper(request, rid + ':tool')]
+        response, charges = _account_response(response, prior, request, observation, 'read:' + rid)
+        budget = response['budget']
+        accepted = plan.get('risk_acceptance')
+        if budget['status'] != 'fit' and not (budget['status'] == 'unknown' and accepted
+                and 'context_observation' not in budget['unknown_items']
+                and all(c['upper'] is not None for c in charges)
+                and all(c['upper'] is not None for c in _delivered_costs(frozen, state))
+                and sum(c['upper'] for c in prior + charges if c['upper'] is not None)
+                    <= budget['available_after_reserve']):
+            return _report(root, frozen, state, dict(schema_version='read-1', status='needs_decision',
+                           reason='read_budget', budget=budget), 'read', context=observation)
+        if not direct:
+            charges.extend(prior[-2:])
+        if previous_id != rid:
+            reads[previous_id]['status'] = 'superseded'
+        latest[original_id] = rid
+        _write(path, ticket)
+        reads[rid] = dict(status=response['status'], ticket_hash=digest(encode(ticket)), item_id=item_id,
+                          selection_id=selection_id, read_option=option)
+        state['report_costs'].extend(charges)
+        _write(root / 'progress.json', state)
+        return response
+
+
+def record_read(store, receipt_file, event_id, instruction):
+    """Confirm a complete tool return before the existing five-target transaction."""
+    path = Path(receipt_file).resolve()
+    root = path.parent
+    with lock_file(root / '.lock'):
+        frozen, checksum = _load(root)
+        request = frozen['request']
+        if (Path(request['host_project']).resolve() != store.project or request['host_thread'] != store.thread):
+            raise Conflict('Wrong receipt host')
+        state = _progress(root, checksum)
+        ticket = _json(path)
+        rid = ticket['receipt_id']
+        row = state.get('reads', {}).get(rid)
+        if not row or row['ticket_hash'] != digest(encode(ticket)) or path.name != rid + '.receipt.json':
+            raise Conflict('Unknown or modified read ticket')
+        if row['status'] == 'superseded':
+            raise Conflict('An explicit retry superseded this incomplete delivery')
+        plan = _selected(root, frozen, checksum, ticket['selection_id'])
+        original = dict(message_ref=plan['instruction_ref'], user_text=plan['user_text'])
+        if (ticket['selection_hash'] != plan['selection_hash'] or
+                any(instruction.get(k) != v for k, v in original.items()) or
+                instruction.get('complete') is not True or instruction.get('end_token') != ticket['end_token']):
+            raise Conflict('Incomplete tool output or wrong authorization')
+        string(instruction.get('tool_ref'), 'actual tool result reference')
+        string(instruction.get('origin_agent'), 'origin agent')
+        match(event_id, r'[A-Za-z0-9_-]{1,80}', 'event id')
+        delivery_ref = root / (rid + '.delivery.json')
+        if 'event_id' in row:
+            if row['event_id'] != event_id or row['confirmation_hash'] != digest(encode(instruction)):
+                raise Conflict('Receipt already bound to another event or confirmation')
+            delivery = _json(delivery_ref)
+            if digest(encode(delivery)) != row['delivery_hash']:
+                raise Conflict('Confirmed delivery changed')
+        else:
+            option = ticket['read_option']
+            mode = option['mode']
+            receipt = {k: v for k, v in ticket.items() if k not in ('schema_version','issued_at','end_token')}
+            receipt.update(actual_range=option['range'], delivered_at=now(), origin_agent=instruction['origin_agent'],
+                           confirmed_complete=True, tool_ref=instruction['tool_ref'])
+            delivery = dict(schema_version='delivery-1', receiver_project=str(store.project),
+                            receiver_thread=store.thread, instruction_ref=plan['instruction_ref'],
+                            approved_range=option['range'], receipt=receipt)
+            if mode in ('text', 'transcript'):
+                if instruction.get('delivered_hash') != ticket['delivered_hash']:
+                    raise Conflict('Incomplete or mismatched text hash')
+                receipt['read_mode'] = 'direct_text'
+            else:
+                payload = Path(string(instruction.get('payload_path'), 'tool payload'))
+                if not payload.is_absolute() or not payload.is_file():
+                    raise Conflict('Missing actual tool payload')
+                if instruction.get('actual_range') != option['range'] or instruction.get('delivered_hash') != file_digest(payload):
+                    raise Conflict('Actual tool range or payload mismatch')
+                receipt['read_mode'] = 'direct_image' if mode == 'image' else mode
+                receipt['delivered_hash'] = instruction['delivered_hash']
+                delivery['payload_path'] = str(payload)
+                if mode == 'delegate_summary':
+                    agent = string(instruction.get('delegate_id'), 'actual delegate')
+                    check(agent != instruction['origin_agent'], 'Separate delegate required')
+                    receipt['delegation'] = dict(agent_id=agent, source_range=option['range'], summary_path=str(payload),
+                                                 limitations=string(instruction.get('limitations'), 'summary limitations'))
+            _write(delivery_ref, delivery)
+            row.update(event_id=event_id, status='confirmed', delivery_hash=digest(encode(delivery)),
+                       confirmation_hash=digest(encode(instruction)))
+            _write(root / 'progress.json', state)
+        result = store.commit_inheritance(dict(delivery['receipt'], delivery_ref=str(delivery_ref)), event_id, original)
+        row['status'] = 'recorded'
+        version = next((v for v in frozen['discovery']['source_versions']
+                        if Path(v['root']).resolve() == store.project), None)
+        if version:
+            _, current = catalog_snapshot(store.project)
+            previous = state.get('receiver_version', version)
+            if current['revision'] == previous['revision'] + 1 and current['project_id'] == previous['project_id']:
+                state['receiver_version'] = current
+        notice = dict(schema_version='record-read-1', status='recorded', event_id=event_id,
+                      receipt_id=rid, already_recorded=result.get('already_recorded', False))
+        return _report(root, frozen, state, notice, 'record-read')
 
 
 class Parser(argparse.ArgumentParser):
@@ -875,9 +1111,17 @@ def main(argv=None):
         discover = sub.add_parser('discover')
         discover.add_argument('--request-file', required=True)
         discover.add_argument('--output', required=True)
+        record = sub.add_parser('record-read')
+        record.add_argument('--receipt-file', required=True)
+        record.add_argument('--event-id', required=True)
+        record.add_argument('--instruction-file', required=True)
+        recover = sub.add_parser('recover-read')
+        recover.add_argument('--transaction', required=True)
+        recover.add_argument('--mode', required=True, choices=['complete', 'rollback'])
         for action, args in (
             ('page', ('cursor',)), ('ack-page', ('receipt-file',)), ('status', ()),
             ('tiers', ('tiers-file',)), ('select', ('selection-file', 'context-file')),
+            ('read', ('selection', 'item', 'context-file')),
         ):
             command = sub.add_parser(action)
             command.add_argument('--preflight', required=True)
@@ -887,6 +1131,12 @@ def main(argv=None):
                 command.add_argument('--approval-file')
         args = parser.parse_args(argv)
         store = Store(args.project, args.thread)
+        if args.action == 'recover-read':
+            result = store.recover_inheritance(args.transaction, args.mode)
+            print(encode(dict(result, ok=True)).decode('utf-8'), end='')
+            return 0
+        if args.action == 'record-read':
+            args.preflight = str(Path(args.receipt_file).resolve().parent)
         if args.action == 'discover':
             request = _json(args.request_file)
         else:
@@ -907,6 +1157,10 @@ def main(argv=None):
             result = preflight_status(args.preflight)
         elif args.action == 'tiers':
             result = save_tiers(args.preflight, _json(args.tiers_file))
+        elif args.action == 'read':
+            result = read_selected(args.preflight, args.selection, args.item, _json(args.context_file))
+        elif args.action == 'record-read':
+            result = record_read(store, args.receipt_file, args.event_id, _json(args.instruction_file))
         else:
             result = select_scope(args.preflight, _json(args.selection_file), _json(args.context_file))
         print(encode(dict(result, ok=True)).decode('utf-8'), end='')

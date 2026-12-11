@@ -178,3 +178,7 @@ covered_artifacts 对每个核验项记录 artifact_id 和 sha256。辅助报告
 蒸馏用 store.py recover --batch <batch> --mode complete 或 rollback。
 继承在 S1 使用 Store.recover_inheritance(transaction_id, mode)。
 恢复只接受匹配快照和前后哈希的现场，发现外改或损坏会保留现有文件供核对。
+
+## 融合批次
+
+新增 coverage 写 unit_model=incremental_v1、previous_successful_anchor 和 previous_unit_id（首次均为 null），保留 start/end、previous_compaction、original_visibility。成功新增蒸馏单元，接手累计更新。旧 stage_key 和替换规则只适用旧协议。save-candidate 增加 --metadata，按正式接口提供 chat、stage、handover 概括和标签、chat 的 title 和 keywords、materials、material_ids、topic_handling、source_refs。prepare-publication 后按 artifacts 和 semantic_owner 审核全部项目，再记录双报告与用户放行。继承回执登记和恢复见 inherit.md。

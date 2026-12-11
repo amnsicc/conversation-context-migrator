@@ -216,8 +216,8 @@ def inspect_media(source):
 
 
 
-def inspect_subtitle(source, stream):
-    """Count subtitle text bytes locally without returning subtitle text."""
+def inspect_subtitle(source, stream, *, include_text=False):
+    """Count locally by default. Only an authorized read requests the text."""
     if type(stream) is not int or stream < 0:
         raise ValueError('Subtitle stream must be a nonnegative stream index')
     source = Path(source).resolve()
@@ -238,7 +238,11 @@ def inspect_subtitle(source, stream):
         content = '\n'.join('\n'.join(p.splitlines()[2:]) for p in paragraphs)
         if not content.strip():
             raise Unsupported('Subtitle track has no extractable text')
-        return dict(status='ok', source_sha256=before, subtitle_stream=stream,
-                    subtitle_utf8_bytes=len(content.encode('utf-8')))
+        result = dict(status='ok', source_sha256=before, subtitle_stream=stream,
+                      subtitle_utf8_bytes=len(content.encode('utf-8')))
+        if include_text:
+            result['text'] = content
+            result['actual_range'] = {'kind': 'full'}
+        return result
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         return {'status': 'unavailable', 'reason': str(exc)}
