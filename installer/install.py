@@ -73,7 +73,7 @@ def install(home, output):
             require(isinstance(groups.get(event, []), list), 'Existing Hook event must be a list', 2)
             groups.setdefault(event, []).append(entry)
         # Write a recovery journal before any destination is created.
-        receipt = {'version': 'phase-7-candidate-20261115-001', 'home': str(home),
+        receipt = {'version': 'context-inheritance-s4-candidate', 'home': str(home),
                    'skills': {}, 'registration': str(registration), 'status': 'installing',
                    'before_registration': before.decode('utf-8-sig') if before is not None else None,
                    'before_registration_hex': before.hex() if before is not None else None,
