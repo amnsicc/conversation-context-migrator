@@ -10,7 +10,7 @@ from uuid import uuid4
 
 from budget import age_seconds, assess_budget, estimate, observe_context
 from catalog import (CatalogTransactionUnavailable, array, catalog_snapshot, chat_key, check, discover_catalogs, integer, match, obj,
-                     SHA, string, strings)
+                     SHA, is_supported_image, string, strings)
 from readers import normalize_range
 from store import Store, StoreError, digest, encode, lock_file, now, file_digest
 
@@ -460,7 +460,7 @@ def _item_option(row, index):
         suffix = Path(item['source_path']).suffix.lower()
         media_type = item.get('media_type') or ''
         is_pdf = suffix == '.pdf' and media_type in ('', 'application/pdf')
-        is_image = suffix in ('.png', '.jpg', '.jpeg') and (not media_type or media_type.startswith('image/'))
+        is_image = is_supported_image(item['source_path'], media_type)
         is_video = media_type.startswith('video/') or suffix in ('.mp4', '.mkv', '.mov', '.webm', '.avi')
         if mode == 'page_images' or span['kind'] == 'pages':
             check(is_pdf, 'Page coordinates require a registered PDF')

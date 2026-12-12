@@ -1562,11 +1562,11 @@ class Store:
                              if (m['material_id'] in entry['material_ids'] or associated.intersection(m['unit_ids'])) and
                              (m['material_id'], m['version_id']) == (version.get('material_id'), version.get('version_id'))), None)
             require(material is not None, 'Unknown source material version', 3)
-            if mode == 'direct_image':
-                require((material['media_type'] or '').startswith('image/'),
-                        'Direct image delivery requires an image material', 3)
             expected_path = (source.safe(source.root / material['saved_path']) if material['saved_path'] else
                              Path(material['source_path']))
+            if mode == 'direct_image':
+                require(catalog.is_supported_image(expected_path, material['media_type']),
+                        'Direct image delivery requires a registered PNG or JPEG', 3)
             expected_hash = material['sha256']
         source_path = Path(catalog.absolute(receipt.get('source_path'), 'source path'))
         require(catalog.path_key(str(expected_path)) == catalog.path_key(str(source_path)) and

@@ -84,6 +84,11 @@ def absolute(value, name):
     return value
 
 
+def is_supported_image(path, media_type):
+    return Path(path).suffix.lower() in ('.png', '.jpg', '.jpeg') and (
+        not media_type or media_type.startswith('image/'))
+
+
 def validate_material(value):
     m = obj(value, 'material')
     for name in ('material_id', 'version_id'):
