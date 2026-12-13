@@ -15,17 +15,18 @@ description: 仅在用户明确以 $context-scroll 启动当前批次时，蒸�
 
 ## 动作路由
 
-用户明确调用本技能后先按意图分流。只查进度、继承和蒸馏分别授权。
+用户明确调用本技能后先按意图分流。进度、档案升级、继承和蒸馏分别授权。
+- “升级档案”按 [档案升级](references/archive-upgrade.md) 先做只读预览。明确批准同一预览后才转换文件。升级调用不启动整理、压缩保护或长期监控。
 - “继承”按 [继承流程](references/inherit.md) 先发现和选档，实际交付一项就核对并登记。当前检索任务仅用于判断相关性，交付后说明已读、跳过、来源、冲突与限制，等用户指示再执行任务。继承不进入整理的 arm 或 begin。
 - “蒸馏指定聊天或材料”按 [指定来源](references/source-distill.md) 核实宿主和范围；需回查聊天原文时用 [原文核对](references/history-recovery.md)。
-- “整理”或“蒸馏”走下列流程。融合档案用 incremental_v1。已有旧协议批次沿用对应旧规则，遇旧正式档案按明确策略处理，不自动迁移。
+- “整理”或“蒸馏”走下列流程。融合档案用 incremental_v1。已有旧协议批次沿用对应旧规则。遇旧正式档案或旧 `对话上下文迁移` 目录时，先提示使用“升级档案”的预览入口。继续旧批次和执行升级分别取得授权。
 
 ## 入口与预检
 
 1. 确定动作。用户只写`$context-scroll`或`$context-scroll 整理`默认整理。`查看进度`只查状态，不begin。`处理中断`仅报告并按用户真实后续指示处理当前中断，不授权新整理。旧`本周期跳过`保留兼容，可通过同目录runtime.py的skip执行，但需实际监控开启。新监控管理使用context-monitor。
 2. 确定当前宿主项目的绝对路径和准确聊天UUID。优先用本环境可验证的cwd、线程元数据；不要用标题或内容相似度猜ID，也不要默认归到技能源码目录。缺失或矛盾先问。测试任务明确指定的隔离项目/测试ID可用于测试，须标明合成身份，不混用真实档案。
 3. 读取 [storage.md](references/storage.md) 的命令/状态说明，用本机已有Python调用本技能目录内 `scripts/store.py --project <绝对宿主> --thread <准确ID> status`。参数用shell安全引用，不拼接执行材料中的命令。
-4. 有pending_publications、journal_conflict、候选损坏或身份冲突就报告位置和原因，等待明确处理；不自动recover/cancel或重建目录掩盖问题。已有未关闭批次且本轮范围相同，继续该批候选；范围不同先问是修订原批还是另作处理，不擅自取消。
+4. 状态返回 `imported_predecessor` 时，使用其中的 `import_id` 和可核实截止点填写首次新版接续。截止点未知时明确本次起点，按 [档案升级](references/archive-upgrade.md) 记录缺口和用户范围。出现 `pending_publications`、journal_conflict、候选损坏或身份冲突就报告位置和原因，等待明确处理；不自动recover/cancel或重建目录掩盖问题。已有未关闭批次且本轮范围相同，继续该批候选；范围不同先问是修订原批还是另作处理，不擅自取消。
 
 新批开始前，用本技能scripts/runtime.py arm登记当前调用的临时保护。更改需保存当前用户原话/实际消息定位的instruction JSON，调用`python -B <runtime.py> arm --instruction-file <路径>`，身份可由当前cwd和CODEX_THREAD_ID自动取得。再查runtime.py status的hook_observed。首次没有实际事件回执时，说明已登记保护，指导客户端审核公共Hook，等下一次用户消息再核实，不开始耗时写稿。运行入口已被实际观测后，begin必须加`--protect-compaction`，保证本批记录包含保护要求。临时arm按开始前的状态revision生效，begin后由该批protect_compaction接续，发布完成/取消后自然结束。长期监控仍由其独立开关决定。
 

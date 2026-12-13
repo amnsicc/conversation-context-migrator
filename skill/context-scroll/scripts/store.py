@@ -210,8 +210,14 @@ class Store:
             with lock_file(self.safe(self.root / '.locks' / (self.thread + '.lock'))):
                 yield
 
+    def upgrade_pending(self):
+        path = self.safe(self.root / '.升级/journal.json')
+        return path.is_file() and read_json(path)['status'] == 'pending'
+
     def transaction_issues(self):
         found = {}
+        if self.upgrade_pending():
+            found['archive-upgrade'] = 'Archive upgrade pending recovery'
         if self.root.exists():
             for folder in self.root.iterdir():
                 if folder.name.startswith('.') or not folder.is_dir():
@@ -289,7 +295,9 @@ class Store:
         if s['status'] not in ('published', 'cancelled'):
             return True
         if s.get('unit_model') == 'incremental_v1':
-            batch = s['batch_id']
+            batch = s.get('batch_id')
+            if batch is None and s.get('imported_handover') and not s['publications']:
+                return False
             path = self.fusion_location('distill', batch) / 'journal.json'
             if not self.safe(path).is_file():
                 require(not any(p['batch_id'] == batch for p in s['publications']),
@@ -555,6 +563,12 @@ class Store:
         require(type(number) is int and number == len(publications) and
                 (not latest and anchor is None or latest and latest['number'] == number
                  and latest['anchor'] == anchor), 'Invalid successful distillation baseline', 3)
+        if not latest and s and s.get('imported_handover'):
+            from archive_upgrade import load_imported_predecessor
+            imported = load_imported_predecessor(self)
+            anchor, previous = imported['cutoff_ref'], imported['import_id']
+            if anchor is None:
+                self.validate_bootstrap_coverage(coverage)
         require(coverage['previous_successful_anchor'] == anchor and coverage['previous_unit_id'] == previous,
                 'Incremental predecessor does not match the last successful publication', 3)
         require(all(isinstance(coverage.get(k), str) and coverage[k].strip() for k in ('start', 'end')),
@@ -799,7 +813,7 @@ class Store:
                         'legacy_archive_requires_explicit_policy', 3)
             return None, None
         baseline = read_json(self.safe(self.project_baseline))
-        require(baseline.get('schema_version') == catalog.SCHEMA,
+        require(baseline.get('schema_version') in (catalog.SCHEMA, 'inheritance-2'),
                 'legacy_archive_requires_explicit_policy', 3)
         require(self.file_hash(catalog_path) == baseline.get('catalog_sha256') and
                 self.file_hash(self.root / '项目目录.md') == baseline.get('project_index_sha256'),
@@ -819,12 +833,16 @@ class Store:
                 handover_path = self.root / entry['thread_id'] / '接手单元.md'
                 require(self.file_hash(handover_path) == (handover['sha256'] if handover else None),
                         'Published handover changed', 3)
-            owner = Store(str(self.project), baseline['thread_id'])
-            journal = owner.read_fusion_journal(baseline['kind'], baseline['transaction_ref'])
-            require(journal['status'] == 'committed' and
-                    journal['operations'][-(2 if journal['kind'] == 'distill' else 1)]['after'] == baseline_hash,
-                    'Project baseline has no matching transaction', 3)
-            owner.verify_fusion_terminal(journal)
+            if baseline['kind'] == 'upgrade':
+                from archive_upgrade import verify_baseline
+                verify_baseline(self, baseline, baseline_hash)
+            else:
+                owner = Store(str(self.project), baseline['thread_id'])
+                journal = owner.read_fusion_journal(baseline['kind'], baseline['transaction_ref'])
+                require(journal['status'] == 'committed' and
+                        journal['operations'][-(2 if journal['kind'] == 'distill' else 1)]['after'] == baseline_hash,
+                        'Project baseline has no matching transaction', 3)
+                owner.verify_fusion_terminal(journal)
             for edge in value['edges']:
                 receiver_project, _, receiver_thread = edge['receiver_chat_key'].partition(':')
                 if receiver_project != value['project_id']:
@@ -999,12 +1017,20 @@ class Store:
         self.save_state(s)
         return {'status': s['status'], 'batch_id': batch, 'candidates': s['candidates']}
 
+    def previous_handover_hash(self, s):
+        if s['publications']:
+            return s['publications'][-1]['formal_hashes']['接手单元.md']
+        if s.get('imported_handover'):
+            from archive_upgrade import load_imported_predecessor
+            return load_imported_predecessor(self)['sha256']
+        return None
+
     def verify_distill_formal(self, s, value):
         publications = s['publications']
         for publication in publications:
             self.verify_fusion_terminal(self.read_fusion_journal('distill', publication['batch_id']))
         handover = self.home / '接手单元.md'
-        expected = publications[-1]['formal_hashes']['接手单元.md'] if publications else None
+        expected = self.previous_handover_hash(s)
         require(self.file_hash(handover) == expected, 'Formal handover changed', 3)
         path = self.home / s['distill_assignment']['target']
         require(self.file_hash(path) is None, 'Incremental unit target already exists', 3)
@@ -1166,6 +1192,9 @@ class Store:
                 issues[self.thread] = 'Journal conflict: ' + str(exc)
                 pending.append(self.thread)
         result['transaction_issues'] = issues
+        if not pending and s and s.get('imported_handover') and not s['publications']:
+            from archive_upgrade import load_imported_predecessor
+            result['imported_predecessor'] = load_imported_predecessor(self)
         if self.safe(self.interruption_path).exists():
             interruption = read_json(self.interruption_path)
             result['interruption'] = interruption
@@ -1195,6 +1224,7 @@ class Store:
             pending = self.pending()
             if operation == 'status':
                 return self.status(s)
+            require(not self.upgrade_pending(), 'Recover pending archive upgrade first')
             if operation == 'ack-interruption':
                 self.batch_dir(arg['batch'])
                 require(s is not None and s['batch_id'] == arg['batch'], 'Not the active batch', 3)
@@ -1256,6 +1286,8 @@ class Store:
                 assignment = None
                 distill = None
                 if model == 'incremental_v1':
+                    require(not (self.project / '对话上下文迁移/上下文单元索引.md').exists(),
+                            'Upgrade legacy context archive before beginning incremental distillation')
                     require(s is None or s.get('unit_model') == model,
                             'legacy_archive_requires_explicit_policy', 3)
                     self.catalog_baseline()
@@ -1535,27 +1567,45 @@ class Store:
         require(approved['kind'] == 'full' or (actual['kind'] == approved['kind'] and
                 approved['start'] <= actual['start'] <= actual['end'] <= approved['end']),
                 'Actual delivery exceeds authorized range', 3)
-        project_id, _, thread = catalog.check_key(receipt.get('source_chat_key')).partition(':')
-        source = Store(catalog.absolute(receipt.get('source_project_root'), 'source project'), thread)
+        source_key = catalog.string(receipt.get('source_chat_key'), 'source key')
+        project_id, _, thread = source_key.partition(':')
+        historical = bool(re.fullmatch(r'legacy-[a-f0-9]{40}', thread))
+        source_thread = ('00000000-0000-4000-8000-000000000000' if historical
+                         else catalog.check_key(source_key).partition(':')[2])
+        source = Store(catalog.absolute(receipt.get('source_project_root'), 'source project'), source_thread)
         require(not source.pending(), 'Source project has an incomplete transaction', 3)
         source_catalog, source_baseline = source.catalog_baseline()
         require(source_catalog and source_catalog['project_id'] == project_id, 'Source project identity mismatch', 3)
         entry = next((c for c in source_catalog['chats'] if c['thread_id'] == thread), None)
-        require(entry is not None, 'Receipt source chat is not registered', 3)
+        require(entry is not None or historical, 'Receipt source chat is not registered', 3)
         unit_id, material_version = receipt.get('source_unit_id'), receipt.get('material_version')
         require((unit_id is None) != (material_version is None), 'Specify one source unit or material version')
         frozen_source = None
         if unit_id is not None:
             require(mode != 'direct_image', 'Direct images require a registered image material', 3)
             catalog.match(unit_id, catalog.TOKEN, 'source unit ID')
-            units = entry['distill_units'] + ([entry['handover']] if entry['handover'] else [])
+            units = entry['distill_units'] + ([entry['handover']] if entry['handover'] else []) if entry else []
             unit = next((u for u in units if u['unit_id'] == unit_id), None)
             if unit is None:
-                expected_path, expected_hash, frozen_source = self.historical_handover(source, unit_id)
+                legacy = next((row for row in source_catalog.get('legacy_units', [])
+                               if row['unit_id'] == unit_id and
+                               (row['thread_id'] == thread or historical and row['thread_id'] is None
+                                and unit_id == thread)), None)
+                if legacy is not None:
+                    expected_path = source.safe(source.root / legacy['path'])
+                    expected_hash = legacy['sha256']
+                    if entry and legacy['original_role'] == 'handover':
+                        original = source.home / '接手单元.md'
+                        if catalog.path_key(receipt['source_path']) == catalog.path_key(str(original)):
+                            expected_path, frozen_source = original, expected_path
+                else:
+                    require(not historical, 'Unknown legacy history source')
+                    expected_path, expected_hash, frozen_source = self.historical_handover(source, unit_id)
             else:
                 expected_path = source.safe(source.root / unit['path'])
                 expected_hash = unit['sha256']
         else:
+            require(entry is not None, 'Historical unit source cannot supply a material version')
             version = catalog.obj(material_version, 'material version')
             associated = {u['unit_id'] for u in entry['distill_units'] + ([entry['handover']] if entry['handover'] else [])}
             material = next((m for m in source_catalog['materials']
@@ -1665,7 +1715,7 @@ class Store:
             event = read_json(snapshot)
             self.check_event_retry(event, event_id, receipt, instruction, reserved)
             project_root = Path(catalog.absolute(event['registered_source_root'], 'registered source root'))
-            return project_root, catalog.check_key(event['source_chat_key']).partition(':')[0], event['delivery_evidence_sha256']
+            return project_root, event['source_chat_key'].partition(':')[0], event['delivery_evidence_sha256']
         return None
 
     def commit_inheritance(self, receipt, event_id, instruction):
@@ -2087,7 +2137,7 @@ class Store:
             key = catalog.chat_key(value['project_id'], self.thread)
             indexed = next(c for c in value['chats'] if c['chat_key'] == key)
             require(catalog.path_key(value['project_root']) == catalog.path_key(str(self.project)) and
-                    baseline['schema_version'] == catalog.SCHEMA and baseline['revision'] == value['revision'] and
+                    baseline['schema_version'] == value['schema_version'] and baseline['revision'] == value['revision'] and
                     baseline['catalog_sha256'] == ops[pos + 2]['after'] and
                     baseline['project_index_sha256'] == ops[pos + 1]['after'] and
                     baseline['chat_indexes'][indexed['directory_path']] == ops[pos]['after'] and
@@ -2164,7 +2214,7 @@ class Store:
     def planned_baseline(self, value, outputs, kind, ref, prior):
         indexes = dict(prior.get('chat_indexes', {}))
         indexes[f'{self.thread}/对话目录.md'] = digest(outputs[f'{self.thread}/对话目录.md'])
-        return encode({'schema_version': catalog.SCHEMA, 'revision': value['revision'],
+        return encode({'schema_version': value['schema_version'], 'revision': value['revision'],
                        'catalog_sha256': digest(outputs['.状态/catalog.json']),
                        'project_index_sha256': digest(outputs['项目目录.md']), 'chat_indexes': indexes,
                        'thread_id': self.thread, 'kind': kind, 'transaction_ref': ref})
@@ -2199,8 +2249,7 @@ class Store:
         prior, before = self.fusion_directory_before(current)
         state_target = f'{self.thread}/.状态/state.json'
         before[destinations['stage']] = None
-        before[destinations['handover']] = (s['publications'][-1]['formal_hashes']['接手单元.md']
-                                             if s['publications'] else None)
+        before[destinations['handover']] = self.previous_handover_hash(s)
         before[state_target] = digest(encode(s))
         baseline = self.planned_baseline(json.loads(outputs['.状态/catalog.json']), outputs, 'distill', batch, prior)
         targets = [*outputs.items(), ('.状态/project-baseline.json', baseline), (state_target, encode(final))]
@@ -2260,14 +2309,14 @@ class Store:
         return digest(encode({k: journal[k] for k in ('schema_version', 'thread_id', 'batch_id',
                                                      'transaction_id', 'created_at', 'operations')}))
 
-    def verify_terminal(self, journal):
+    def verify_terminal(self, journal, *, state=None):
         self.validate_journal(journal)
         path = self.receipt_path(journal)
         require(path.is_file(), 'Terminal journal has no verified completion receipt', 3)
         receipt = read_json(path)
         require(receipt.get('journal_sha256') == self.journal_digest(journal) and
                 receipt.get('outcome') == journal['status'], 'Journal and completion receipt disagree', 3)
-        s = self.load()
+        s = self.load() if state is None else state
         require(s is not None, 'Terminal journal has no archive state', 3)
         publication = next((p for p in s['publications'] if p['batch_id'] == journal['batch_id']), None)
         if journal['status'] == 'committed':

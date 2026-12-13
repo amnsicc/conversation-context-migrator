@@ -153,7 +153,7 @@ def unit(value, thread, number=None):
 
 def validate_catalog(value):
     c = obj(value, 'catalog')
-    check(c.get('schema_version') == SCHEMA, 'Unsupported catalog version')
+    check(c.get('schema_version') in (SCHEMA, 'inheritance-2'), 'Unsupported catalog version')
     integer(c.get('revision'), 'catalog revision')
     pid = match(c.get('project_id'), TOKEN, 'project_id')
     root = absolute(c.get('project_root'), 'project_root')
@@ -202,7 +202,7 @@ def validate_catalog(value):
         check('handover' in chat, 'Missing handover')
         if chat['handover'] is not None:
             unit_ids.append(unit(chat['handover'], thread))
-        previous = None
+        previous = chat.get('imported_predecessor')
         for n, u in enumerate(array(chat.get('distill_units'), 'distill_units'), 1):
             unit_id = unit(u, thread, n)
             check(u['previous_unit_id'] == previous, 'Wrong catalog predecessor')
@@ -210,16 +210,32 @@ def validate_catalog(value):
             previous = unit_id
     local_keys = unique(keys, 'chat identity')
     unique(unit_ids, 'unit identity')
+    legacy = {}
+    for row in array(c.get('legacy_units', []), 'legacy units'):
+        check(c['schema_version'] == 'inheritance-2', 'Legacy records need the imported catalog version')
+        ident = match(row.get('unit_id'), r'legacy-[a-f0-9]{40}', 'Legacy unit identity')
+        check(ident not in legacy and row.get('path') == f'.升级/版本/{ident}.md', 'Invalid legacy unit path')
+        match(row.get('sha256'), SHA, 'Legacy source hash')
+        check(row.get('thread_id') is None or chat_key(pid, row['thread_id']) in local_keys,
+              'Unregistered legacy owner')
+        legacy[ident] = row
     directions = []
     events = []
     for edge in array(c.get('edges'), 'edges'):
         obj(edge, 'relationship')
-        source = check_key(edge.get('source_chat_key'))
+        source = edge.get('source_chat_key')
+        source_project, _, history_id = source.partition(':') if isinstance(source, str) else ('', '', '')
+        historical = bool(re.fullmatch(r'legacy-[a-f0-9]{40}', history_id))
+        if historical:
+            check((source_project == pid and history_id in legacy) or source_project in projects,
+                  'Unknown historical relationship source')
+        else:
+            source = check_key(source)
         receiver = check_key(edge.get('receiver_chat_key'))
         check(receiver in local_keys, 'Relationship must belong to the receiving project')
         for k in (source, receiver):
             party = k.partition(':')[0]
-            check(k in local_keys or party in projects, 'Unknown relationship endpoint')
+            check(k in local_keys or party in projects or (historical and k == source), 'Unknown relationship endpoint')
         directions.append((source, receiver))
         refs = array(edge.get('event_refs'), 'event_refs')
         check(refs, 'Relationship needs actual events')
@@ -233,13 +249,39 @@ def validate_catalog(value):
     return c
 
 
+def _legacy_material_line(material, prefix=''):
+    location = material['saved_path'] or material['source_path']
+    name = Path(material['source_path']).name
+    if prefix and material['saved_path']:
+        location = location.removeprefix(prefix) if location.startswith(prefix) else '../' + location
+    details = []
+    if material.get('legacy_purpose_ref'):
+        details.append('旧登记用途：' + material['purpose'])
+    if material['summary']:
+        details.append('材料原件摘录：' + material['summary'])
+    if not details:
+        details.append('说明待核实')
+    return '- 材料 [' + name + '](' + quote(location) + ') · ' + ' · '.join(details)
+
+
+def _legacy_unit_lines(unit, prefix=''):
+    title = unit.get('title', '历史单元')
+    lines = [f'- [{title}]({quote(prefix + unit["path"])})']
+    if unit['summary'] and unit['summary'] != title:
+        lines.append('  - ' + unit['summary'])
+    for label, field in (('标签', 'tags'), ('关键词', 'keywords')):
+        if unit.get(field):
+            lines.append('  - ' + label + ' ' + ' / '.join(unit[field]))
+    return lines
+
+
 def render_directories(catalog, key):
     c = validate_catalog(catalog)
     chats = {chat['chat_key']: chat for chat in c['chats']}
-    check(key in chats, 'Unknown chat for directory rendering')
-    selected = chats[key]
+    check(key is None or key in chats, 'Unknown chat for directory rendering')
+    selected = chats.get(key)
     project = ['# 项目目录', '', f'目录版本 {c["revision"]}']
-    chat = ['# 对话目录', '', f'聊天ID {selected["thread_id"]}']
+    chat = ['# 对话目录', '', f'聊天ID {selected["thread_id"]}'] if selected else []
     for entry in sorted(chats.values(), key=lambda item: item['chat_key']):
         details = ['', f'## {entry["title"]}', entry['summary'] or '概括未知',
                    '标签 ' + ' / '.join(entry['tags']), '关键词 ' + ' / '.join(entry['keywords'])]
@@ -259,13 +301,34 @@ def render_directories(catalog, key):
                 lines.append(f'- [蒸馏{u["number"]:03d}]({quote(u["path"].removeprefix(prefix))}) {u["summary"] or ""} {tags}')
             for m in sorted(c['materials'], key=lambda x: (x['material_id'], x['version_id'])):
                 if m['material_id'] in entry['material_ids']:
+                    if m.get('legacy_material'):
+                        lines.append(_legacy_material_line(m, prefix))
+                        continue
                     location = m['saved_path'] or m['source_path']
                     lines.append(f'- 材料 {m["material_id"]}/{m["version_id"]} · {m["purpose"]} · '
                                  f'{m["summary"] or "摘要未知"} · {m["participation"]["level"]} · '
                                  f'{m["validity"]["status"]} · {location}')
+    historical = c.get('legacy_units', [])
+    old_ids = {}
+    for unit in historical:
+        if unit.get('old_id'):
+            old_ids.setdefault(unit['old_id'], []).append(unit['path'])
+    for unit in historical:
+        project.extend(_legacy_unit_lines(unit))
+        for entry in unit['legacy_links']:
+            target = old_ids.get(entry['target_id'], [])
+            label = entry['target_id']
+            if len(target) == 1:
+                label = f'[{label}]({quote(target[0])})'
+            project.append(f'  - 旧档案记载继承自 {label} · {entry["detail"]}')
+        if selected and selected['thread_id'] == unit['thread_id']:
+            chat.extend(_legacy_unit_lines(unit, '../'))
     attached = {material for entry in chats.values() for material in entry['material_ids']}
     for m in sorted(c['materials'], key=lambda x: (x['material_id'], x['version_id'])):
         if m['material_id'] not in attached:
+            if m.get('legacy_material'):
+                project.append(_legacy_material_line(m))
+                continue
             project.append(f'- 未挂载材料 {m["material_id"]}/{m["version_id"]} · {m["summary"] or "摘要未知"} · '
                            f'{m["saved_path"] or m["source_path"]}')
     for edge in sorted(c['edges'], key=lambda e: (e['source_chat_key'], e['receiver_chat_key'])):
@@ -280,14 +343,17 @@ def render_directories(catalog, key):
             location = path.removeprefix(receiver_thread + '/') if key == receiver else path
             chat.append(label + '、'.join(f'[{event}]({quote(local + location + event_filename(event))})'
                                           for event in refs))
-    if selected['pending_since_publication']:
+    if selected and selected['pending_since_publication']:
         chat.append('- 发布后新增继承 ' + '、'.join(selected['pending_since_publication']))
-    return {selected['directory_path']: ('\n'.join(chat) + '\n').encode('utf-8'),
-            '项目目录.md': ('\n'.join(project) + '\n').encode('utf-8')}
+    result = {selected['directory_path']: ('\n'.join(chat) + '\n').encode('utf-8')} if selected else {}
+    result['项目目录.md'] = ('\n'.join(project) + '\n').encode('utf-8')
+    return result
 
 
 def _assert_catalog_readable(project):
     """Check transaction control files and target names without opening formal bodies."""
+    from archive_upgrade import upgrade_pending
+    check(not upgrade_pending(project), 'Pending archive upgrade')
     archive = project / '上下文维护'
     if not archive.is_dir():
         return
@@ -419,6 +485,19 @@ def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
                                   source_path=str(location), available=available, archive_managed=True))
                 if not available:
                     warnings.append({'kind': 'unavailable_unit', 'project_id': pid, 'unit_id': unit['unit_id']})
+        active = {chat['handover']['unit_id'] for chat in value['chats'] if chat['handover']}
+        for unit in value.get('legacy_units', []):
+            if unit['unit_id'] in active:
+                continue
+            location = project / '上下文维护' / unit['path']
+            owner = unit['thread_id']
+            key = chat_key(pid, owner) if owner else pid + ':' + unit['unit_id']
+            available = location.is_file() and location.resolve() == location
+            units.append(dict(unit, item_id=pid + ':' + unit['unit_id'], project_id=pid, chat_key=key,
+                              material_ids=[], source_path=str(location), archive_managed=True,
+                              available=available))
+            if not available:
+                warnings.append({'kind': 'unavailable_unit', 'project_id': pid, 'unit_id': unit['unit_id']})
         for material in value['materials']:
             key = (material['material_id'], material['version_id'])
             location = (project / '上下文维护' / material['saved_path']
