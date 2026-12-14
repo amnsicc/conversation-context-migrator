@@ -4,6 +4,7 @@
 
 - `discover --request-file <JSON> --output <新目录>` 冻结登记目录元数据。指定入口是已登记单元的绝对路径，
   `project_roots` 补充允许扫描的反向和独立项目。缺失、版本冲突和未完成事务都报告在该范围内。
+  本机 Codex 请求请提供当前根聊天的 `profile.transcript_path`、实际模型 `target_model` 和正数 `observation_max_age_seconds`。省略文本和包装估算参数时使用脚本的本地估计。若同一轮还没有完整用量记录，等下一条记录后重试预检或分页。
 - `page --preflight <目录> [--cursor <游标>]` 返回固定页。单卡超限保持未交付，
   预算累计完整响应和重发。同页重发会新增实际交付记录。未知预算下，
   `page --approval-file <JSON>` 只接受绑定返回的 preflight_hash、page_id、

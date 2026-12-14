@@ -190,9 +190,15 @@ def create_preflight(request, output_dir):
     for field in ('host_project', 'host_thread', 'intent', 'entry', 'instruction_ref'):
         string(request.get(field), field)
     host = Store(request['host_project'], request['host_thread'])
-    obj(request.get('profile'), 'profile')
+    profile = obj(request.get('profile'), 'profile')
     obj(request.get('context'), 'context')
-    string(request['profile'].get('target_model'), 'target_model')
+    string(profile.get('target_model'), 'target_model')
+    if profile.get('transcript_path'):
+        basis = 'Codex local UTF-8 size estimate, without an exact tokenizer'
+        profile.setdefault('metadata_byte_bound_basis', basis)
+        profile.setdefault('text_byte_bound_basis', basis)
+        profile.setdefault('wrapper_estimate', dict(
+            lower=0, upper=1024, basis='Codex local tool response allowance per reply, not measured'))
     reserve = integer(request.get('reserve_tokens'), 'reserve_tokens')
     roots = array(request.get('project_roots', []), 'project_roots')
     discovery = discover_catalogs(Path(request['entry']), [Path(string(root, 'root')) for root in roots])

@@ -169,16 +169,26 @@ def observe_context(archive_home, expected_thread, profile):
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         return dict(result, reason='Transcript unavailable: ' + str(exc))
     context, root_usage, count, count_ref = None, None, None, None
+    waiting_for_count = False
     for offset, row in rows:
         if not isinstance(row, dict) or not isinstance(p := row.get('payload'), dict):
             continue
         typ = row.get('type')
         if typ == 'compacted' or typ == 'event_msg' and p.get('type') == 'task_started':
             context, root_usage, count = None, None, None
+            waiting_for_count = False
         elif typ == 'turn_context':
             context, root_usage, count = p, None, None
+            waiting_for_count = False
         elif typ == 'token_usage_record' and context and p.get('turn_id') == context.get('turn_id'):
-            root_usage, count = p, None
+            root_usage = p
+            usage = p.get('usage')
+            if not (context.get('turn_id') and p.get('root_turn_id') == context['turn_id']
+                    and context.get('model') == target and p.get('model', target) == target
+                    and all(p.get(k, expected_thread) == expected_thread for k in ('thread_id', 'session_id'))
+                    and isinstance(usage, dict) and _count(usage.get('total_tokens'))):
+                count = None
+            waiting_for_count = True
         elif typ == 'event_msg' and p.get('type') == 'token_count' and root_usage and context:
             info = p.get('info')
             if not isinstance(info, dict):
@@ -195,10 +205,15 @@ def observe_context(archive_home, expected_thread, profile):
                 count = dict(window_tokens=window, used_tokens=used,
                              observed_at=row.get('timestamp'), auto_compact_limit=compact if _count(compact) and compact else None)
                 count_ref = f'{path}#byte={offset}'
+                waiting_for_count = False
             else:
                 count = None
     if count is None:
         return dict(result, reason='No matching current root-turn measurement')
+    if waiting_for_count:
+        # The latest usage can arrive before its matching count. Keep the earlier
+        # window from this turn, with the newer usage as an occupancy floor.
+        count['used_tokens'] = max(count['used_tokens'], root_usage['usage']['total_tokens'])
     age = age_seconds(count['observed_at'])
     freshness = 'fresh' if age is not None and 0 <= age <= ttl else 'stale'
     return dict(result, **count, observed_ref=count_ref, freshness=freshness)

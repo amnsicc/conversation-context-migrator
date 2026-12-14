@@ -218,6 +218,39 @@ class TestDiscovery(unittest.TestCase):
                     self.assertEqual(page['status'], 'delivered_metadata')
                     self.assertGreaterEqual(page['budget']['added_upper'], actual + cost)
 
+    def test_local_inheritance_handles_pending_count_and_omitted_estimates(self):
+        _, _, unit = self.entries[0]
+        q = request(self.projects[1], unit)
+        rollout = self.root / 'SYNTHETIC-rollout.jsonl'
+        model = q['profile']['target_model']
+        q['profile'] = dict(target_model=model, transcript_path=str(rollout), observation_max_age_seconds=600)
+        rows = [
+            dict(type='session_meta', payload=dict(id=D)),
+            dict(type='turn_context', payload=dict(turn_id='turn', model=model)),
+            dict(type='token_usage_record', payload=dict(turn_id='turn', root_turn_id='turn',
+                                                        thread_id=D, model=model, usage=dict(total_tokens=12))),
+            dict(type='event_msg', timestamp=datetime.now(timezone.utc).isoformat(),
+                 payload=dict(type='token_count', info=dict(last_token_usage=dict(total_tokens=12),
+                                                           model_context_window=999999))),
+            dict(type='token_usage_record', payload=dict(turn_id='turn', root_turn_id='turn',
+                                                        thread_id=D, model=model, usage=dict(total_tokens=35))),
+        ]
+
+        def save_rollout():
+            rollout.write_bytes(b''.join(json.dumps(row).encode() + b'\n' for row in rows))
+
+        save_rollout()
+        report = create_preflight(q, self.output)
+        self.assertEqual(report['status'], 'scanned')
+        page = read_metadata_page(self.output, report['first_cursor'])
+        self.assertEqual(page['status'], 'delivered_metadata')
+        self.assertEqual(page['body_reads'], 0)
+        self.assertEqual(page['budget']['basis']['context']['used_tokens'], 35)
+        self.assertEqual(page['budget']['compaction_safety'], 'unknown')
+        rows.append(dict(type='compacted', payload={}))
+        save_rollout()
+        self.assertEqual(preflight_status(self.output)['budget']['status'], 'unknown')
+
     def test_status_uses_live_model_and_cumulative_ledger(self):
         _, _, unit = self.entries[0]
         q = request(self.projects[1], unit)
