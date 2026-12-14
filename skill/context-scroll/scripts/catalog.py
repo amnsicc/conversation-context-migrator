@@ -295,19 +295,29 @@ def render_directories(catalog, key):
                 lines.append('- 尚无正式接手')
             else:
                 u = entry['handover']
-                lines.append(f'- [当前接手]({quote(u["path"].removeprefix(prefix))}) {u["summary"] or ""}')
+                tags = ' / '.join(u['tags'])
+                lines.append(f'- [当前接手]({quote(u["path"].removeprefix(prefix))}) {u["summary"] or ""} {tags}'.rstrip())
             for u in entry['distill_units']:
                 tags = ' / '.join(u['tags'])
                 lines.append(f'- [蒸馏{u["number"]:03d}]({quote(u["path"].removeprefix(prefix))}) {u["summary"] or ""} {tags}')
             for m in sorted(c['materials'], key=lambda x: (x['material_id'], x['version_id'])):
-                if m['material_id'] in entry['material_ids']:
-                    if m.get('legacy_material'):
-                        lines.append(_legacy_material_line(m, prefix))
-                        continue
-                    location = m['saved_path'] or m['source_path']
-                    lines.append(f'- 材料 {m["material_id"]}/{m["version_id"]} · {m["purpose"]} · '
-                                 f'{m["summary"] or "摘要未知"} · {m["participation"]["level"]} · '
-                                 f'{m["validity"]["status"]} · {location}')
+                entry_units = entry['distill_units'] + ([entry['handover']] if entry['handover'] else [])
+                owners = [u for u in entry_units if u['unit_id'] in m['unit_ids']]
+                if m['material_id'] not in entry['material_ids'] and not owners:
+                    continue
+                if m.get('legacy_material'):
+                    lines.append(_legacy_material_line(m, prefix))
+                    continue
+                location = m['saved_path'] or m['source_path']
+                line = (f'- 材料 {m["material_id"]}/{m["version_id"]} · {m["purpose"]} · '
+                        f'{m["summary"] or "摘要未知"} · {m["participation"]["level"]} · '
+                        f'{m["validity"]["status"]} · {location}')
+                if m['topics']:
+                    line += ' · 主题 ' + ' / '.join(m['topics'])
+                if owners:
+                    line += ' · 关联单元 ' + '、'.join(
+                        f'[{Path(u["path"]).stem}]({quote(u["path"].removeprefix(prefix))})' for u in owners)
+                lines.append(line)
     historical = c.get('legacy_units', [])
     old_ids = {}
     for unit in historical:
@@ -324,8 +334,10 @@ def render_directories(catalog, key):
         if selected and selected['thread_id'] == unit['thread_id']:
             chat.extend(_legacy_unit_lines(unit, '../'))
     attached = {material for entry in chats.values() for material in entry['material_ids']}
+    chat_units = {u['unit_id'] for entry in chats.values()
+                  for u in entry['distill_units'] + ([entry['handover']] if entry['handover'] else [])}
     for m in sorted(c['materials'], key=lambda x: (x['material_id'], x['version_id'])):
-        if m['material_id'] not in attached:
+        if m['material_id'] not in attached and chat_units.isdisjoint(m['unit_ids']):
             if m.get('legacy_material'):
                 project.append(_legacy_material_line(m))
                 continue
@@ -429,7 +441,7 @@ def _check_catalog_transactions(project):
         raise CatalogTransactionUnavailable(f'Catalog transaction visibility unresolved: {exc}') from exc
 
 
-def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
+def discover_catalogs(entry: Path, project_roots: list[Path], *, related_only=False) -> dict:
     from collections import deque
     from store import StoreError
 
@@ -470,6 +482,36 @@ def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
                      for ref in value['known_projects'] if ref['project_id'] in linked)
     for key, expected in assertions:
         check(by_root[key] in (None, expected), f'Registered project identity mismatch: {expected}')
+
+    reasons = {}
+    if related_only:
+        origin = versions[0]['project_id']
+        graph = {}
+        for catalog in projects.values():
+            for relation in catalog['edges']:
+                source = relation['source_chat_key'].partition(':')[0]
+                receiver = relation['receiver_chat_key'].partition(':')[0]
+                if source != receiver:
+                    graph.setdefault(source, []).append((receiver, source, receiver))
+                    graph.setdefault(receiver, []).append((source, source, receiver))
+        reasons[origin] = {'kind': 'entry'}
+        queue = deque([origin])
+        while queue:
+            pid = queue.popleft()
+            for other, source, receiver in sorted(graph.get(pid, [])):
+                if other in projects and other not in reasons:
+                    reasons[other] = dict(kind='relationship', via=pid, source=source, receiver=receiver)
+                    queue.append(other)
+        by_id = {version['project_id']: version for version in versions}
+        versions = [by_id[pid] for pid in reasons]
+        warnings = [row for row in warnings if row.get('project_id') in reasons or row['kind'] == 'unavailable_project']
+        for pid in reasons:
+            known = {ref['project_id'] for ref in projects[pid]['known_projects']}
+            for other, source, receiver in sorted(set(graph.get(pid, []))):
+                if other not in projects and other not in known:
+                    warning = dict(kind='unresolved_project', project_id=other, source=source, receiver=receiver)
+                    if warning not in warnings:
+                        warnings.append(warning)
 
     chats, units, materials, edges = [], [], {}, []
     for version in versions:
@@ -535,4 +577,4 @@ def discover_catalogs(entry: Path, project_roots: list[Path]) -> dict:
     return dict(schema_version='discovery-1', status='scanned', projects=versions, source_versions=versions,
                 project_count=len(versions), chats=chats, chat_keys=sorted(keys), unit_entries=units,
                 materials=list(materials.values()), edges=edges, warnings=warnings, body_reads=0,
-                entry_ids=entry_ids, coverage_limit='Reverse discovery is limited to scanned registered roots')
+                entry_ids=entry_ids, discovery_reasons=reasons, coverage_limit='Reverse discovery is limited to scanned registered roots')

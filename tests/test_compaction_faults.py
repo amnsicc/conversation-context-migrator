@@ -48,6 +48,20 @@ class CompactionFaultTests(unittest.TestCase):
         self.call('PostCompact', trigger='manual')
         self.call('SessionStart', source='compact', turn_id=None)
 
+    def test_protected_begin_without_receipt_then_compaction_still_pauses(self):
+        self.assertFalse((self.store.home / '.状态/runtime-receipt.json').exists())
+        coverage = dict(start='SYNTHETIC:start', end='SYNTHETIC:end',
+                        previous_compaction=None, original_visibility='SYNTHETIC source')
+        batch = self.store.execute('begin', coverage_file=self.js('coverage.json', coverage),
+                                   protect_compaction=True)['batch_id']
+        self.assertTrue(hooks.read_json(self.store.state_path)['protect_compaction'])
+        self.pair('protected-without-receipt')
+        self.assertEqual(self.interruption()['status'], 'awaiting_user')
+        with self.assertRaisesRegex(hooks.StoreError, 'Compaction interrupted'):
+            self.store.execute('begin', coverage_file=self.js('coverage.json', coverage),
+                               protect_compaction=True)
+        self.ack(batch)
+
     def test_fallback_duplicate_preserves_second_ack_and_real_third_resets(self):
         batch = self.begin(); self.pair('first'); self.ack(batch)
         self.turn = str(uuid.uuid4()); key = self.turn+':manual'

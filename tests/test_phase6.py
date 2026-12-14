@@ -82,9 +82,18 @@ class RuntimeTests(unittest.TestCase):
         self.store.execute('ack-interruption', batch=batch, instruction_file=str(p))
         self.store.execute('cancel', batch=batch, reason='SYNTHETIC after explicit instruction')
 
-    def test_guard_required_before_drafting_and_bootstrap_requires_scope(self):
-        with self.assertRaises(base.hooks.StoreError):
-            self.begin(protect_compaction=True)
+    def test_protected_begin_does_not_require_current_receipt(self):
+        for receipt in (None, {'runtime_sha256': 'SYNTHETIC stale'}):
+            with self.subTest(receipt=receipt):
+                if receipt:
+                    self.store.write(self.store.home / '.状态/runtime-receipt.json', base.hooks.encode(receipt))
+                self.manage('arm')
+                self.assertFalse(self.manage('status')['hook_observed'])
+                batch = self.begin(protect_compaction=True)
+                self.assertTrue(self.store.load()['protect_compaction'])
+                self.store.execute('cancel', batch=batch, reason='SYNTHETIC completed test')
+
+    def test_bootstrap_still_requires_scope(self):
         with self.assertRaises(base.hooks.StoreError):
             self.begin(coverage={'mode': 'bootstrap'})
         batch = self.begin(coverage={'mode': 'bootstrap', 'history_sources': ['SYNTHETIC inherited summary'],

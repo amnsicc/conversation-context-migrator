@@ -1,4 +1,4 @@
-"""Freeze and page registered metadata, then resolve a read plan. No delivery."""
+"""Budget project directories, resolve a read plan and register actual delivery."""
 import argparse
 from copy import deepcopy
 import json
@@ -64,7 +64,8 @@ def _preflight_context(frozen):
 
 
 def _unavailable_sources(discovery):
-    return [warning for warning in discovery['warnings'] if warning['kind'] == 'unavailable_project']
+    return [warning for warning in discovery['warnings']
+            if warning['kind'] in ('unavailable_project', 'unavailable_directory', 'unresolved_project')]
 
 
 def _metadata_estimate(value, request, label, *, text=None):
@@ -185,7 +186,7 @@ def _overview_status(assessment):
         assessment['status'], 'needs_decision')
 
 
-def create_preflight(request, output_dir):
+def create_preflight(request, output_dir, *, directory=False):
     request = deepcopy(obj(request, 'preflight request'))
     for field in ('host_project', 'host_thread', 'intent', 'entry', 'instruction_ref'):
         string(request.get(field), field)
@@ -201,7 +202,11 @@ def create_preflight(request, output_dir):
             lower=0, upper=1024, basis='Codex local tool response allowance per reply, not measured'))
     reserve = integer(request.get('reserve_tokens'), 'reserve_tokens')
     roots = array(request.get('project_roots', []), 'project_roots')
-    discovery = discover_catalogs(Path(request['entry']), [Path(string(root, 'root')) for root in roots])
+    discovery = discover_catalogs(Path(request['entry']), [Path(string(root, 'root')) for root in roots],
+                                  related_only=directory)
+    if directory:
+        check(discovery['entry_ids'], 'A registered entry unit path is required')
+        return _create_directory_preflight(request, discovery, output_dir)
     gaps = _unavailable_sources(discovery)
     ident = uuid4().hex
     pages = _pages(discovery, request, ident)
@@ -265,6 +270,163 @@ def create_preflight(request, output_dir):
     return reported
 
 
+def _directory_bytes(path, version=None):
+    path = Path(path)
+    check(path.resolve() == path and path.is_file(), f'Unavailable project directory: {path}')
+    data = path.read_bytes()
+    check(bool(data.strip()), f'Empty project directory: {path}')
+    data.decode('utf-8')
+    if version and version['baseline_present']:
+        baseline = path.parent / '.状态/project-baseline.json'
+        check(baseline.resolve() == baseline, 'Untrusted project directory baseline')
+        binding = _json(baseline)
+        check(binding.get('catalog_sha256') == version['sha256'] and
+              binding.get('project_index_sha256') == digest(data),
+              f'Project directory does not match registered baseline: {path}')
+    return data
+
+
+def _directory_parts(data, project_id, request):
+    limit = integer(request.get('directory_part_bytes', 16000), 'directory_part_bytes', 4)
+    start = 0
+    parts = []
+    while start < len(data):
+        end = min(start + limit, len(data))
+        if end < len(data):
+            newline = data.rfind(b'\\n', start, end)
+            if newline != -1:
+                end = newline + 1
+            else:
+                while data[end] & 0xC0 == 0x80:
+                    end -= 1
+        part_id = f'{project_id}:{len(parts) + 1}'
+        costs = [_metadata_estimate(None, request, part_id, text=data[start:end].decode('utf-8')),
+                 _wrapper(request, part_id + ':wrapper')]
+        costs[0]['read_option'] = dict(mode='directory', range=dict(start_byte=start, end_byte=end))
+        parts.append(dict(part_id=part_id, start_byte=start, end_byte=end, costs=costs))
+        start = end
+    return parts
+
+
+def _gap_refs(gaps):
+    return list(dict.fromkeys(row.get('root') or row['project_id'] for row in gaps))
+
+
+def _directory_parts_for(frozen, delivered=(), omitted_projects=()):
+    return [part for row in frozen['directories'] if row['project_id'] not in omitted_projects
+            for part in row['parts'] if part['part_id'] not in delivered]
+
+
+def _create_directory_preflight(request, discovery, output_dir):
+    directories = []
+    for version in discovery['source_versions']:
+        project_id = version['project_id']
+        path = Path(version['root']) / '上下文维护/项目目录.md'
+        try:
+            _, current = catalog_snapshot(version['root'])
+            if current != version:
+                raise Conflict('Source changed while measuring directory: ' + version['root'])
+            data = _directory_bytes(path, version)
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, Conflict) or not directories or isinstance(exc, CatalogTransactionUnavailable):
+                raise
+            discovery['warnings'].append(dict(kind='unavailable_directory', root=version['root'],
+                                             project_id=project_id, path=str(path), reason=str(exc)))
+            continue
+        directories.append(dict(project_id=project_id, path=str(path), sha256=digest(data), bytes=len(data),
+                                revision=version['revision'], reason=discovery['discovery_reasons'][project_id],
+                                parts=_directory_parts(data, project_id, request)))
+    context = _same_context(request['context'], request)
+    costs = [cost for row in directories for part in row['parts'] for cost in part['costs']]
+    primary_costs = [cost for part in directories[0]['parts'] for cost in part['costs']]
+    gaps = _unavailable_sources(discovery)
+    overview = dict(schema_version='directory-preflight-1', status='scanned', preflight_id=uuid4().hex,
+                    preflight_hash='0' * 64, host_thread=request['host_thread'], entry=request['entry'],
+                    entry_ids=discovery['entry_ids'], coverage_limit=discovery['coverage_limit'],
+                    directories=[dict(row, parts=[{k: v for k, v in part.items() if k != 'costs'}
+                                                  for part in row['parts']]) for row in directories],
+                    unavailable_sources=gaps, body_reads=0, events_recorded=0,
+                    entry_budget=assess_budget(primary_costs, context, request['reserve_tokens']))
+    overview['warnings'] = [{key: row[key] for key in
+                              ('kind', 'project_id', 'unit_id', 'source_chat_key', 'receiver_chat_key', 'event_refs')
+                              if key in row}
+                             for row in discovery['warnings'] if row not in gaps]
+    overview_cost = []
+    while True:
+        entry_budget = assess_budget(primary_costs + overview_cost, context, request['reserve_tokens'])
+        overview['entry_budget'] = {key: entry_budget[key] for key in (
+            'status', 'added_lower', 'added_upper', 'remaining_after_read')}
+        overview['status'] = 'preflight_budget_exceeded'
+        overview, measured = _account_response(overview, costs, request, context, 'directory_overview')
+        if overview_cost and (measured[0]['upper'] is None or
+                              measured[0]['upper'] <= overview_cost[0]['upper']):
+            break
+        overview_cost = measured
+    overview['status'] = ('preflight_budget_exceeded' if overview['budget']['status'] == 'caution'
+                          else _overview_status(overview['budget']))
+    if gaps and overview['status'] == 'scanned':
+        overview['status'] = 'needs_decision'
+    room = overview['budget']['available_after_reserve']
+    response, overview_cost = _bounded_notice(overview, request, 'directory_overview', room)
+    # Keep the complete inventory locally if the diagnostic itself does not fit.
+    overview.pop('preflight_hash', None)
+    frozen = dict(request=request, discovery=discovery, overview=overview, overview_cost=overview_cost,
+                  directories=directories, pages=[])
+    checksum = digest(encode(frozen))
+    root = Path(output_dir)
+    root.mkdir(parents=True, exist_ok=False)
+    _write(root / 'preflight.json', dict(frozen=frozen, preflight_hash=checksum))
+    return dict(response, preflight_hash=checksum)
+
+
+def read_directory_part(preflight_dir, part_id, *, partial=None):
+    root = Path(preflight_dir)
+    with lock_file(root / '.lock'):
+        frozen, checksum = _load(root)
+        if 'directories' not in frozen:
+            raise Conflict('Create a new directory preflight from the registered entry')
+        state = _progress(root, checksum)
+        _fresh(frozen, state)
+        gaps = _unavailable_sources(frozen['discovery'])
+        if any(row.get('transaction_blocked') for row in gaps):
+            raise Conflict('Source transaction visibility unresolved; directory delivery is paused')
+        omitted = []
+        if partial is not None:
+            partial = obj(partial, 'partial directory scope')
+            string(partial.get('instruction_ref'), 'partial scope reference')
+            string(partial.get('user_text'), 'partial scope original text')
+            omitted = strings(partial.get('omitted_projects'), 'omitted projects')
+            check(partial.get('preflight_hash') == checksum and partial.get('unscanned_roots', []) == _gap_refs(gaps)
+                  and set(omitted) <= {row['project_id'] for row in frozen['directories'][1:]},
+                  'Partial scope must bind the exact preflight, omitted project IDs and source gaps')
+        if gaps and partial is None:
+            raise Conflict('Directory coverage has gaps; explicit partial scope required')
+        requested = next((part for part in _directory_parts_for(frozen, omitted_projects=omitted)
+                          if part['part_id'] == part_id), None)
+        check(requested is not None, 'Directory part is outside this preflight or approved directory scope')
+        outstanding = _directory_parts_for(frozen, state['delivered'], omitted)
+        if requested not in outstanding:
+            outstanding.append(requested)  # Re-delivery spends context again.
+        request = frozen['request']
+        context = _preflight_context(frozen)
+        budget = assess_budget(_delivered_costs(frozen, state) + [c for part in outstanding for c in part['costs']],
+                               context, request['reserve_tokens'])
+        if budget['status'] != 'fit':
+            notice = dict(schema_version='directory-preflight-1', status='needs_decision',
+                          reason='directory_budget', preflight_hash=checksum, budget=budget)
+            return _report(root, frozen, state, notice, 'directory', context=context)
+        row = next(row for row in frozen['directories'] if requested in row['parts'])
+        data = _directory_bytes(row['path'])
+        if digest(data) != row['sha256']:
+            raise Conflict('Directory bytes changed: ' + row['path'])
+        _fresh(frozen, state)
+        if part_id not in state['delivered']:
+            state['delivered'].append(part_id)
+        state['deliveries'].append(dict(part_id=part_id, costs=requested['costs'], partial=partial))
+        _write(root / 'progress.json', state)
+        return data[requested['start_byte']:requested['end_byte']]
+
+
 def _load(root):
     value = _json(Path(root) / 'preflight.json')
     frozen = value['frozen']
@@ -277,16 +439,38 @@ def _fresh(frozen, progress=None):
     if any('cost_estimates' in material or any('cost_estimates' in row for row in material['registrations'])
            for material in frozen['discovery']['materials']):
         raise Conflict('Frozen candidates include registered costs; create a new preflight')
+    current_versions = {}
     try:
         for version in frozen['discovery']['source_versions']:
             _, current = catalog_snapshot(version['root'])
+            current_versions[version['project_id']] = current
             registered = (progress or {}).get('receiver_version')
             if current != version and not (current == registered and
                     Path(version['root']).resolve() == Path(frozen['request']['host_project']).resolve()):
                 raise Conflict('Source catalog version changed: ' + version['root'])
     except (OSError, ValueError, StoreError, KeyError, TypeError) as exc:
         raise Conflict('Preflight source unavailable or stale: ' + str(exc)) from exc
+    for row in frozen.get('directories', []):
+        current = current_versions[row['project_id']]
+        try:
+            actual = digest(_directory_bytes(row['path'], current))
+            # A verified receiver baseline can advance when we append our own event.
+            changed_by_registration = (current == (progress or {}).get('receiver_version')
+                                       and current['revision'] != row['revision'])
+            unchanged = actual == row['sha256'] or changed_by_registration
+        except (ValueError, OSError) as exc:
+            raise Conflict('Directory unavailable: ' + row['path']) from exc
+        if not unchanged:
+            raise Conflict('Directory bytes changed: ' + row['path'])
     for gap in _unavailable_sources(frozen['discovery']):
+        if gap['kind'] == 'unresolved_project':
+            continue
+        if gap['kind'] == 'unavailable_directory':
+            try:
+                _directory_bytes(gap['path'], current_versions[gap['project_id']])
+            except (ValueError, OSError):
+                continue
+            raise Conflict('Previously unavailable directory changed; create a new preflight')
         try:
             catalog_snapshot(gap['root'])
         except (OSError, ValueError, StoreError, KeyError, TypeError) as exc:
@@ -337,6 +521,12 @@ def _status(frozen, checksum, state, budget):
     result = dict(frozen['overview'], preflight_hash=checksum, delivered_pages=state['delivered'],
                   processed_pages=[p for p, r in state['acknowledgements'].items() if r['processed']],
                   unreturned_pages=[i for i in ids if i not in state['delivered']], body_reads=0, budget=budget)
+    if 'directories' in frozen:
+        pending = [part['part_id'] for part in _directory_parts_for(frozen, state['delivered'])]
+        for key in ('delivered_pages', 'processed_pages', 'unreturned_pages'):
+            del result[key]
+        result.update(delivered_parts=state['delivered'], undelivered_parts=pending,
+                      status='complete' if not pending else 'scanned')
     reads = state.get('reads', {})
     if reads:
         result['read_progress'] = [dict(receipt_id=key, **row) for key, row in reads.items()]
@@ -357,7 +547,7 @@ def _status(frozen, checksum, state, budget):
                     unavailable_sources=gaps)
     if budget['status'] != 'fit':
         return dict(result, status='needs_decision', reason='cumulative_metadata_budget')
-    if len(result['processed_pages']) == len(ids) and frozen['overview']['budget']['status'] == 'fit':
+    if 'directories' not in frozen and len(result['processed_pages']) == len(ids) and frozen['overview']['budget']['status'] == 'fit':
         result['status'] = 'complete'
     return result
 
@@ -440,14 +630,35 @@ def acknowledge_page(preflight_dir, receipt):
 TIERS = ('conservative', 'recommended', 'sufficient')
 
 
-def _index(frozen):
+def _index(frozen, projects=None):
     discovery = frozen['discovery']
-    return {item['item_id']: item for key in ('unit_entries', 'materials') for item in discovery[key]}
+    if projects is None or 'directories' not in frozen:
+        return {item['item_id']: item for key in ('unit_entries', 'materials') for item in discovery[key]}
+    index = {row['item_id']: row for row in discovery['unit_entries'] if row['project_id'] in projects}
+    for row in discovery['materials']:
+        registrations = [reg for reg in row['registrations'] if reg['project_id'] in projects]
+        if registrations:
+            preferred = next((reg for reg in registrations if reg['available']), registrations[0])
+            index[row['item_id']] = dict(row, registrations=registrations, source_path=preferred['read_path'],
+                                         available=preferred['available'], archive_managed=bool(preferred['saved_path']))
+    return index
+
+
+def _item_id(row, index):
+    key = string(row.get('item_id'), 'item_id')
+    if key not in index and Path(key).is_absolute():
+        canonical = Path(key).resolve()
+        matches = [item_id for item_id, item in index.items()
+                   if canonical in {Path(item['source_path']).resolve(),
+                                    *(Path(r['read_path']).resolve() for r in item.get('registrations', []))}]
+        if len(matches) == 1:
+            return matches[0]
+    return key
 
 
 def _item_option(row, index):
     row = obj(row, 'read item')
-    item_id = string(row.get('item_id'), 'item_id')
+    item_id = _item_id(row, index)
     check(item_id in index, f'Unknown item or version: {item_id}')
     option = obj(row.get('read_option'), 'read_option')
     mode = option.get('mode')
@@ -552,19 +763,34 @@ def _resolve_section(read, index):
     return dict(read, read_option=dict(option, range=result['actual_range']))
 
 
-def _partial_approval(value, checksum, missing, roots):
+def _partial_approval(value, checksum, missing, roots, *, field='unprocessed_pages'):
     if value is None:
         return False
     value = obj(value, 'partial acceptance')
     string(value.get('instruction_ref'), 'partial acceptance reference')
     string(value.get('user_text'), 'partial acceptance original text')
-    check(value.get('preflight_hash') == checksum and value.get('unprocessed_pages') == missing
+    check(value.get('preflight_hash') == checksum and value.get(field) == missing
           and value.get('unscanned_roots', []) == roots,
           'Partial approval must bind current omissions and preflight hash')
     return True
 
 
 def _processed(frozen, progress, checksum, partial):
+    if 'directories' in frozen:
+        delivered = set(progress['delivered'])
+        done = {row['project_id'] for row in frozen['directories']
+                if all(part['part_id'] in delivered for part in row['parts'])}
+        missing = [part['part_id'] for row in frozen['directories'] if row['project_id'] not in done
+                   for part in row['parts'] if part['part_id'] not in delivered]
+        gaps = _unavailable_sources(frozen['discovery'])
+        if any(row.get('transaction_blocked') for row in gaps):
+            raise Conflict('Source transaction visibility unresolved; dependent selection is paused')
+        if frozen['directories'][0]['project_id'] not in done:
+            raise Conflict('Deliver the complete entry project directory before proposing tiers')
+        if (missing or gaps) and not _partial_approval(partial, checksum, missing, _gap_refs(gaps),
+                                                       field='undelivered_parts'):
+            raise Conflict('Explicit partial scope required for omitted directories or source gaps')
+        return done, missing, bool(missing or gaps)
     done = {page for page, receipt in progress['acknowledgements'].items() if receipt['processed']}
     missing = [p['page_id'] for p in frozen['pages'] if p['page_id'] not in done]
     gaps = _unavailable_sources(frozen['discovery'])
@@ -578,6 +804,11 @@ def _processed(frozen, progress, checksum, partial):
 
 
 def _visible(frozen, done):
+    if 'directories' in frozen:
+        discovery = frozen['discovery']
+        return ({row['item_id'] for row in discovery['unit_entries'] if row['project_id'] in done}
+                | {row['item_id'] for row in discovery['materials']
+                   if any(r['project_id'] in done for r in row['registrations'])})
     return {item['item_id'] for page in frozen['pages'] if page['page_id'] in done
             for field in ('unit_entries', 'materials') for item in page[field]}
 
@@ -594,7 +825,7 @@ def _save_tiers(root, proposal):
     check(proposal.get('preflight_hash') == checksum, 'Tier proposal belongs to another preflight')
     done, omitted, partial = _processed(frozen, _progress(root, checksum), checksum, proposal.get('partial_acceptance'))
     visible = _visible(frozen, done)
-    index = _index(frozen)
+    index = _index(frozen, done)
     entries = set(frozen['discovery']['entry_ids'])
     check(entries, 'A versioned entry unit is required')
     tiers = obj(proposal.get('tiers'), 'tiers')
@@ -618,7 +849,7 @@ def _save_tiers(root, proposal):
         cards, reads, skipped, material_entries = set(), list(units), set(), []
         for row in array(tier.get('material_entries'), 'material_entries'):
             row = obj(row, 'material entry')
-            item_id = string(row.get('item_id'), 'material item_id')
+            item_id = _item_id(row, index)
             check(item_id in index and 'registrations' in index[item_id], 'Unknown material version')
             reason = string(row.get('reason'), 'material read or skip reason')
             cards.add(item_id)
@@ -632,7 +863,9 @@ def _save_tiers(root, proposal):
                 entry = _item_option(row, index)
                 reads.append(entry)
             material_entries.append(dict(entry, decision=choice, reason=reason))
-        check(required <= cards and (unit_ids | cards) <= visible, 'Tier omits attached materials or uses unseen metadata')
+        check((unit_ids | cards) <= visible, 'Tier uses unseen metadata')
+        if 'directories' not in frozen:
+            check(required <= cards, 'Tier omits attached materials')
         check(not skipped.intersection(row['item_id'] for row in reads), 'Material cannot be both read and skipped')
         explicit = [_resolve_section(row, index) for row in reads]
         reads = _merged(explicit)
@@ -645,12 +878,19 @@ def _save_tiers(root, proposal):
         report = assess_budget(metadata_costs + costs, observation, request['reserve_tokens'])
         normalized[name] = dict(unit_reads=units, material_entries=material_entries,
                                 resolved_items=reads, costs=costs, budget=report)
+        if 'directories' in frozen:
+            normalized[name]['unlisted_material_policy'] = 'skip'
+            normalized[name]['unlisted_attached_material_count'] = len(required - cards)
+            normalized[name]['read_labels'] = {row['item_id']: Path(index[row['item_id']]['source_path']).name
+                                               for row in reads}
         if (support := tier.get('support')) is not None:
             normalized[name]['support'] = (strings(support, 'tier support') if isinstance(support, list)
                                            else string(support, 'tier support'))
     result = dict(schema_version='tiers-2', status='ready', preflight_hash=checksum, tiers=normalized,
                   host_thread=frozen['request']['host_thread'], partial=partial, unprocessed_pages=omitted,
                   partial_acceptance=proposal.get('partial_acceptance'))
+    if 'directories' in frozen:
+        result['undelivered_parts'] = omitted
     if gaps := _unavailable_sources(frozen['discovery']):
         result['unavailable_sources'] = gaps
     result['tiers_hash'] = digest(encode(result))
@@ -779,13 +1019,14 @@ def _select_scope(root, selection, context):
         raise Conflict('Candidate scope changed; rebuild tier proposal')
     rows = tiers['tiers'][tier]['resolved_items']
     gaps = _unavailable_sources(frozen['discovery'])
-    index = _index(frozen)
+    index = _index(frozen, done)
     add = array(selection.get('add', []), 'add')
     remove = array(selection.get('remove', []), 'remove')
     normalized_add = [_resolve_section(_item_option(row, index), index) for row in add]
     check(all(row['item_id'] in _visible(frozen, done) for row in normalized_add), 'Explicit addition needs exposed metadata')
     for cut in remove:
         cut = obj(cut, 'remove item')
+        cut = dict(cut, item_id=_item_id(cut, index))
         if cut.get('item_id') not in {row['item_id'] for row in rows}:
             raise Conflict('Removal does not identify a current selection')
         if cut.get('item_id') in frozen['discovery']['entry_ids']:
@@ -827,6 +1068,9 @@ def _select_scope(root, selection, context):
                   resolved_items=rows, selected_ids=sorted({row['item_id'] for row in rows}),
                   versions={row['item_id']: index[row['item_id']].get('sha256') for row in rows},
                   costs=costs, partial=partial, unprocessed_pages=omitted, content_reads=0)
+    if 'directories' in frozen:
+        result['directory_projects'] = sorted(done)
+        result['undelivered_parts'] = omitted
     if gaps:
         result['unavailable_sources'] = gaps
     scope = {key: result[key] for key in ('preflight_hash', 'tiers_hash', 'intent', 'versions',
@@ -925,7 +1169,7 @@ def read_selected(preflight_dir, selection_id, item_id, context):
             raise Conflict('Select one approved item and exact read option')
         row = candidates[0]
         option = row['read_option']
-        item = _index(frozen)[item_id]
+        item = _index(frozen, plan.get('directory_projects'))[item_id]
         if plan['versions'][item_id] != item['sha256']:
             raise Conflict('Selected source version changed')
         host = Store(request['host_project'], request['host_thread'])
@@ -1114,9 +1358,10 @@ def main(argv=None):
         parser.add_argument('--project', required=True)
         parser.add_argument('--thread', required=True)
         sub = parser.add_subparsers(dest='action', required=True, parser_class=Parser)
-        discover = sub.add_parser('discover')
-        discover.add_argument('--request-file', required=True)
-        discover.add_argument('--output', required=True)
+        for action in ('discover', 'discover-directory'):
+            discover = sub.add_parser(action)
+            discover.add_argument('--request-file', required=True)
+            discover.add_argument('--output', required=True)
         record = sub.add_parser('record-read')
         record.add_argument('--receipt-file', required=True)
         record.add_argument('--event-id', required=True)
@@ -1126,6 +1371,7 @@ def main(argv=None):
         recover.add_argument('--mode', required=True, choices=['complete', 'rollback'])
         for action, args in (
             ('page', ('cursor',)), ('ack-page', ('receipt-file',)), ('status', ()),
+            ('directory', ('part',)),
             ('tiers', ('tiers-file',)), ('select', ('selection-file', 'context-file')),
             ('read', ('selection', 'item', 'context-file')),
         ):
@@ -1135,6 +1381,8 @@ def main(argv=None):
                 command.add_argument('--' + key, required=key != 'cursor')
             if action == 'page':
                 command.add_argument('--approval-file')
+            if action == 'directory':
+                command.add_argument('--partial-file')
         args = parser.parse_args(argv)
         store = Store(args.project, args.thread)
         if args.action == 'recover-read':
@@ -1143,17 +1391,25 @@ def main(argv=None):
             return 0
         if args.action == 'record-read':
             args.preflight = str(Path(args.receipt_file).resolve().parent)
-        if args.action == 'discover':
+        discovery_action = args.action in ('discover', 'discover-directory')
+        if discovery_action:
             request = _json(args.request_file)
         else:
             frozen, checksum = _load(args.preflight)
             request = frozen['request']
         if Path(request.get('host_project', '')).resolve() != store.project or request.get('host_thread') != store.thread:
             raise Conflict('Preflight belongs to another host project or thread')
-        if args.action != 'discover':
+        if not discovery_action:
             bound_preflight = (Path(args.preflight), checksum, args.action)
-        if args.action == 'discover':
-            result = create_preflight(request, args.output)
+        if discovery_action:
+            result = create_preflight(request, args.output, directory=args.action == 'discover-directory')
+        elif args.action == 'directory':
+            partial = _json(args.partial_file) if args.partial_file else None
+            result = read_directory_part(args.preflight, args.part, partial=partial)
+            if isinstance(result, bytes):
+                sys.stdout.buffer.write(result)
+                sys.stdout.buffer.flush()
+                return 0
         elif args.action == 'page':
             approval = _json(args.approval_file) if args.approval_file else None
             result = read_metadata_page(args.preflight, args.cursor, approval=approval)

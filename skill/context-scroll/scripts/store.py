@@ -1264,12 +1264,6 @@ class Store:
                 require(all(isinstance(coverage[k], str) and coverage[k].strip() for k in ('start', 'end', 'original_visibility')),
                         'Coverage locators and visibility must be nonempty strings')
                 if arg.get('protect_compaction'):
-                    receipt_path = self.safe(self.home / '.状态/runtime-receipt.json')
-                    require(receipt_path.exists(), 'Public Hook has not been observed; review it and retry this chat', 3)
-                    receipt = read_json(receipt_path)
-                    require(receipt.get('thread_id') == self.thread and receipt.get('project') == str(self.project)
-                            and receipt.get('runtime_sha256') == runtime_digest(),
-                            'Public Hook receipt is absent or belongs to a different runtime', 3)
                     reminder_path = self.safe(self.home / '.状态/reminder.json')
                     require(not reminder_path.exists() or not read_json(reminder_path).get('cycle_uncertain'),
                             'Resolve unknown compaction before starting a protected batch', 3)

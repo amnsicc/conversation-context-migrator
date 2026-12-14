@@ -1,45 +1,33 @@
-# 继承预检和读取计划（S2）
+# 从指定单元继承
 
-通过 `inheritance.py --project <接收项目> --thread <UUID>` 使用以下动作。
-
-- `discover --request-file <JSON> --output <新目录>` 冻结登记目录元数据。指定入口是已登记单元的绝对路径，
-  `project_roots` 补充允许扫描的反向和独立项目。缺失、版本冲突和未完成事务都报告在该范围内。
-  本机 Codex 请求请提供当前根聊天的 `profile.transcript_path`、实际模型 `target_model` 和正数 `observation_max_age_seconds`。省略文本和包装估算参数时使用脚本的本地估计。若同一轮还没有完整用量记录，等下一条记录后重试预检或分页。
-- `page --preflight <目录> [--cursor <游标>]` 返回固定页。单卡超限保持未交付，
-  预算累计完整响应和重发。同页重发会新增实际交付记录。未知预算下，
-  `page --approval-file <JSON>` 只接受绑定返回的 preflight_hash、page_id、
-  delivery_label、unknown_items 及用户原话和定位的批准。
-  `ack-page --preflight <目录> --receipt-file <JSON>`
-  接收 `page_id`、`preflight_hash`、`instruction_ref` 和布尔 `processed`。
-  为收到并声明处理的页保留两类状态。程序测试的 ack 标记 SYNTHETIC。
-- `status --preflight <目录>` 返回已扫描、已交付、调用方声明处理和未交付范围，实际响应计入预算。
-  所报预算使用当前有效观测和本次响应前累计入账的开销。本次响应写入同一账本，计入下次预算。
-  预算不足以返回详细总览或报告时，返回精简诊断，完整清单留在冻结目录。
-- `tiers --preflight <目录> --tiers-file <JSON>` 接收绑定 `preflight_hash` 的
-  `tiers` 对象。三档各含 `unit_reads` 和 `material_entries`。
-  条目用机器 `item_id`。读项使用 `read_option: {mode, range}`。材料还带
-  `decision: read/skip` 与具体 `reason`。程序返回并保存各档实际读项、分项估计及包装开销，
-  以 `read_item_id` 关联读项。各档合计沿用当前窗口、累计目录账本及对应档的分项估计。
-  模型提交的成本字段会被省略。以前保存的提案需重新准备。
-- `select --preflight <目录> --selection-file <JSON> --context-file <JSON>` 接收
-  `preflight_hash`、`tiers_hash`、档位 `tier`、原指令定位 `instruction_ref`、原文
-  `user_text` 与 `add/remove`。同读法的坐标交叠会合并。删除用 item_id 整项删除，
-  或附准确读法和范围做局部扣除。入口变更需新预检。结果绑定范围、各来源哈希、预算和用户原话。
-
-已知来源无法扫描时，`unavailable_sources` 保留路径、原因和事务阻塞状态。即使确认了全部现有页，
-状态仍不能为 complete。未处理完整候选时，`partial_acceptance` 必须绑定当前预检哈希、
-完整的 `unprocessed_pages` 及有缺口时按报告顺序列出的 `unscanned_roots`，附原话与定位。
-普通不可扫描来源可以按明确同意的部分范围继续，档位和计划保留缺口并标为 partial。来源事务状态
-无法确认时暂停依赖选择，恢复并重新预检后再选择。最终选择所需的信息来自已交付并声明处理的页。
-
-预检估计清单交付开销。候选材料卡及分项目登记副本保存身份、版本、摘要和读法等目录字段。
-历史目录的 `cost_estimates` 原样保留在原件，新候选及新登记省略此字段。含该字段的旧冻结预检需重新准备。
-程序在三档提案及最终选择时核对并按本次实际范围和模型重新估算，提案与计划保存本次预算证据。
-范围核对也覆盖被较大范围合并的原始读项。
-明确知情接受 unknown 时，`risk_acceptance` 绑定当前预检、scope_hash 及具体 unknown_items，
-附原话与定位。预算不足仍返回待决定。
-
-预检不发送正文，提取或计数只用作本地范围核对和估算。实际交付、读取回执、自动登记工作流属于 S3。
+1. 保留用户指定的接手单元绝对路径和当前任务原话。用
+   `inheritance.py --project <接收项目> --thread <UUID> discover-directory --request-file <JSON> --output <新目录>`
+   定位已登记入口。请求含 `entry`、`intent`、`instruction_ref`、接收方和预算。可在 `project_roots` 声明可扫描的项目根，
+   程序从指定入口沿登记关系发现项目，包括在该扫描范围内找得到的反向关系。核对发现依据、缺口及目录版本。
+2. 先看本项目 `entry_budget`，再看本项目与关联项目累加的 `budget`。本机 Codex 请求提供当前根聊天
+   `profile.transcript_path`、实际模型 `target_model`、正数 `observation_max_age_seconds` 与本次回复和操作预留。
+   用量未齐可在取得同线程同模型观测后重试。压缩阈值未知时按未知说明。
+3. 预算允许时，按 `directories` 的顺序对每个 `parts` 调用
+   `directory --preflight <目录> --part <part_id>`。成功 stdout 是正式 `项目目录.md` 的原 Markdown 字节。
+   长目录的分段只是传输边界，合起来是同一文件。当前目录的概括、标签、关键词和关系用于判断相关性。
+   禁止从冻结的内部候选文件读取模型目录，禁止为本流程生成另一本目录。预算诊断以 JSON 返回。
+   无需逐页 ack。预检计数不交付单元或材料正文，也不登记继承。
+4. 本项目目录必须完整交付。跨项目累加超额或已登记来源不可扫描时，可以按用户原话缩小范围。
+   `directory --partial-file` 绑定 `preflight_hash`、`omitted_projects`、`unscanned_roots`、`instruction_ref` 和 `user_text`。
+   `unscanned_roots` 按报告顺序取稳定去重的缺口路径或项目 ID。选档用 `partial_acceptance` 绑定同一预检哈希和缺口，
+   并用 `undelivered_parts` 记录没交付的部分。某来源事务状态未确认时停止依赖读取。
+5. 根据目录提出保守、推荐和充分三档，允许等档。每档列出指定入口和其他建议读取的单元，
+   以及材料读法和实际范围。未列出的材料按跳过处理，可以列出对任务有意义的跳过项。程序按档重算实际入选正文与材料。
+   `tiers --preflight <目录> --tiers-file <JSON>` 绑定当前 `preflight_hash`，三档对象位于 `tiers`。
+   `unit_reads` 和 `material_entries` 中的 `item_id` 可用正式 Markdown 链接解析的绝对路径、
+   预检给出的登记 ID 或材料的 `material:<材料ID>:<版本ID>`。旧材料若以留存登记文档为链接，按链接路径定位登记材料。
+   读项给 `read_option: {mode, range}`，材料再给 `decision: read/skip` 及原因。给用户一起看各档读什么、能否放下及其依据。
+6. `select --preflight <目录> --selection-file <JSON> --context-file <JSON>` 接收 `preflight_hash`、`tiers_hash`、
+   `tier`、原指令 `instruction_ref`、`user_text` 与 `add/remove`。同读法交叠范围合并，按最终范围重新计算预算。
+   明确改入口时新建预检。范围明确且预算可继续时执行，遇未知、超额或源版本变化时说明具体卡点。
+   明确接受未知风险时 `risk_acceptance` 绑定 `preflight_hash`、`scope_hash`、`unknown_items`、原话和定位。
+7. 按下方执行与登记。普通入口统一从 `discover-directory` 开始，已有分页预检重新生成。
+   旧分页命令仅保留给显式调用其协议的兼容用途。
 
 ## 执行与登记
 
