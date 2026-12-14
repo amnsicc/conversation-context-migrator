@@ -293,7 +293,7 @@ def _directory_parts(data, project_id, request):
     while start < len(data):
         end = min(start + limit, len(data))
         if end < len(data):
-            newline = data.rfind(b'\\n', start, end)
+            newline = data.rfind(b'\n', start, end)
             if newline != -1:
                 end = newline + 1
             else:

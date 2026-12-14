@@ -86,6 +86,18 @@ class DirectoryInheritanceTests(unittest.TestCase):
         self.assertTrue(proposal['partial'])
         self.assertEqual(proposal['undelivered_parts'], consent['undelivered_parts'])
 
+    def test_available_newline_keeps_a_short_markdown_link_whole(self):
+        self.request['directory_part_bytes'] = 36
+        prefix = b'a' * 20 + b'\n'
+        link = b'[registered material](evidence.txt)\n'
+        self.path.write_bytes(prefix + link)
+
+        result = api.create_preflight(self.request, self.site, directory=True)
+        parts = result['directories'][0]['parts']
+        chunks = [api.read_directory_part(self.site, part['part_id']) for part in parts]
+
+        self.assertEqual(chunks, [prefix, link])
+
     def test_utf8_parts_reconstruct_directory_and_count_redelivery(self):
         self.request['directory_part_bytes'] = 80
         self.path.write_bytes(self.path.read_bytes() + ('目录字节' * 65).encode())
