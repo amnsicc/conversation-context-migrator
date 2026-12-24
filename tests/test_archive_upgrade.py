@@ -34,6 +34,28 @@ class ArchiveUpgradeTests(unittest.TestCase):
         self.approval = dict(plan_hash=self.plan['plan_hash'], message_ref='SYNTHETIC:approve',
                              user_text='SYNTHETIC upgrade confirmed')
 
+    def test_six_column_unit_catalog_keeps_index_summary_and_tags(self):
+        index = self.early / '上下文单元索引.md'
+        header = '| 单元标识 | 对话标识 | 片段 | 绝对路径 | 摘要 | 标签 |\n'
+        divider = '| --- | --- | --- | --- | --- | --- |\n'
+        row = '| ctx-meta | old | 01 | SYNTHETIC | 六列索引原摘要 | 环境审计, 六列索引独有标签 |\n'
+        text = ('- 上下文单元协议版本：3.0\n\n## 单元目录\n' + header + divider + row
+                + '\n## 直接链接\n' + header + divider
+                + row.replace('六列索引原摘要', '其它章节的同 ID'))
+        index.write_bytes(text.encode())
+        old_body = self.unit.read_bytes()
+        plan = prepare_upgrade(self.project)
+        unit, = plan['imports']
+        self.assertEqual(unit['summary'], '六列索引原摘要')
+        self.assertEqual(unit['tags'], ['环境审计', 'Java', '六列索引独有标签'])
+        self.assertEqual(unit['keywords'], ['Maven', 'JAVA_HOME'])
+        apply_upgrade(self.project, plan, dict(self.approval, plan_hash=plan['plan_hash']))
+        archive = self.project / '上下文维护'
+        self.assertIn('六列索引原摘要', (archive / '项目目录.md').read_text(encoding='utf-8'))
+        original = archive / '.升级/原件/对话上下文迁移'
+        self.assertEqual((original / index.name).read_bytes(), text.encode())
+        self.assertEqual((original / self.unit.name).read_bytes(), old_body)
+
     def test_empty_legacy_fields_do_not_consume_their_next_line(self):
         document = ('- 本次蒸馏结束锚点：\r\n'
                     '- 主题标签： \t\r\n'

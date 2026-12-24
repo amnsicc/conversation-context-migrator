@@ -202,15 +202,34 @@ def _merge_legacy_terms(document, index):
     return list(dict.fromkeys(term for term in terms if term))
 
 
+def _early_index_metadata(text):
+    metadata = {}
+    six_column_header = ['单元标识', '对话标识', '片段', '绝对路径', '摘要', '标签']
+    in_unit_directory = six_column_table = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if line.startswith('#'):
+            in_unit_directory = line.lstrip('#').strip() == '单元目录'
+            six_column_table = False
+        if not line.startswith('|'):
+            six_column_table = False
+        columns = [cell.strip().strip('`') for cell in line.strip('|').split('|')]
+        if in_unit_directory and columns == six_column_header:
+            six_column_table = True
+        if not columns[0].startswith(('单元-', 'ctx-')):
+            continue
+        if len(columns) == 8:
+            metadata[columns[0]] = columns[4:7]
+        elif six_column_table and len(columns) == 6:
+            metadata[columns[0]] = [columns[4], columns[5], '']
+    return metadata
+
+
 def _early_records(project, files, bindings):
     rows = []
     index = project / EARLY / EARLY_INDEX
-    index_metadata = {}
-    if f'{EARLY}/{EARLY_INDEX}' in files:
-        for line in index.read_text(encoding='utf-8-sig').splitlines():
-            columns = [cell.strip().strip('`') for cell in line.strip('|').split('|')]
-            if len(columns) == 8 and columns[0].startswith(('单元-', 'ctx-')):
-                index_metadata[columns[0]] = columns[4:7]
+    index_metadata = (_early_index_metadata(index.read_text(encoding='utf-8-sig'))
+                      if f'{EARLY}/{EARLY_INDEX}' in files else {})
     for relative, row in files.items():
         if row['format'] != 'unit-3.0' or not Path(relative).name.startswith('上下文单元-') or not relative.endswith('.md'):
             continue
