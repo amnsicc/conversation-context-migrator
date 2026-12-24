@@ -1280,8 +1280,16 @@ class Store:
                 assignment = None
                 distill = None
                 if model == 'incremental_v1':
-                    require(not (self.project / '对话上下文迁移/上下文单元索引.md').exists(),
-                            'Upgrade legacy context archive before beginning incremental distillation')
+                    old_archive = self.project / '对话上下文迁移'
+                    instruction = coverage.get('legacy_archive_instruction')
+                    if instruction is not None:
+                        require(isinstance(instruction, dict) and instruction.get('decision') == 'leave_in_place'
+                                and all(isinstance(instruction.get(key), str) and instruction[key].strip()
+                                        for key in ('message_ref', 'user_text')),
+                                'Keeping the legacy archive requires a recorded user instruction')
+                    if old_archive.exists() or old_archive.is_symlink():
+                        require(instruction is not None,
+                                'Legacy archive found: preview upgrade or explicitly keep it and start a new-format batch', 3)
                     require(s is None or s.get('unit_model') == model,
                             'legacy_archive_requires_explicit_policy', 3)
                     self.catalog_baseline()

@@ -73,6 +73,40 @@ class FusionCase(unittest.TestCase):
 
 
 class CatalogPublicationTests(FusionCase):
+    def test_explicit_leave_legacy_publishes_only_to_new_archive(self):
+        t = self.t
+        legacy = t.project / '对话上下文迁移'
+        legacy.mkdir()
+        original = {'上下文单元索引.md': b'SYNTHETIC old index\r\n',
+                    '旧接手.md': b'SYNTHETIC old handover\r\n'}
+        for name, payload in original.items():
+            (legacy / name).write_bytes(payload)
+        coverage = dict(unit_model='incremental_v1', mode='first_visible', start='SYNTHETIC:U1',
+                        end='SYNTHETIC:U10', previous_compaction=None,
+                        previous_successful_anchor=None, previous_unit_id=None,
+                        original_visibility='SYNTHETIC current scope')
+        def command(value, code=0):
+            return self.cli('begin', '--coverage-file', t.jsonfile('coverage.json', value), code=code)
+
+        self.assertIn('legacy', command(coverage, code=3)['error'].lower())
+        malformed = dict(decision='leave_in_place', message_ref=' ', user_text='SYNTHETIC skip upgrade')
+        command(dict(coverage, legacy_archive_instruction=malformed), code=2)
+        self.assertIsNone(t.store.load())
+        instruction = dict(malformed, message_ref='SYNTHETIC:user')
+        untracked = t.store.root / '项目目录.md'
+        untracked.write_bytes(b'SYNTHETIC untracked new target')
+        result = command(dict(coverage, legacy_archive_instruction=instruction), code=3)
+        self.assertIn('Untracked project', result['error'])
+        self.assertEqual(untracked.read_bytes(), b'SYNTHETIC untracked new target')
+        untracked.unlink()
+        self.batch = command(dict(coverage, legacy_archive_instruction=instruction))['batch_id']
+        self.assertEqual(t.store.load()['coverage']['legacy_archive_instruction'], instruction)
+        self.approved()
+        self.assertEqual(self.cli('publish', '--batch', self.batch)['status'], 'published')
+        self.assertTrue((t.store.home / '蒸馏单元/蒸馏-001.md').is_file())
+        self.assertTrue((t.store.root / '项目目录.md').is_file())
+        self.assertEqual({p.name: p.read_bytes() for p in legacy.iterdir()}, original)
+
     def test_bootstrap_requires_structured_scope_confirmation(self):
         coverage = dict(unit_model='incremental_v1', start='SYNTHETIC:U1', end='SYNTHETIC:U10',
                         previous_successful_anchor=None, previous_unit_id=None, previous_compaction=None,
