@@ -49,20 +49,22 @@ def checksum_file(path):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def scan_archive(project):
+def scan_archive(project, *, keep_early=False):
     project = Path(project).resolve(strict=True)
     sources, inventory, issues = [], [], []
     for name, schema in ((ARCHIVE, 'legacy-0.2'), (EARLY, 'unit-3.0')):
+        if name == EARLY and keep_early:
+            continue
         location = project / name
         if not location.exists() and not location.is_symlink():
             continue
         require(stat.S_ISDIR(_plain(location).st_mode), f'Archive is not a directory: {location}')
-        observed = _inventory(project, location, schema)
-        if name == ARCHIVE and not observed:
-            continue
         current_catalog = location / '.状态/catalog.json'
         if name == ARCHIVE and current_catalog.exists():
             issues.append(dict(reason='already_current', path=name))
+            continue
+        observed = _inventory(project, location, schema)
+        if name == ARCHIVE and not observed:
             continue
         marker = location / ('.状态/project-baseline.json' if name == ARCHIVE else EARLY_INDEX)
         if marker.is_file():
@@ -241,9 +243,12 @@ def _early_records(project, files, bindings):
     return rows
 
 
-def prepare_upgrade(project, bindings=None, *, recorded_project=None):
-    report = scan_archive(project)
+def prepare_upgrade(project, bindings=None, *, recorded_project=None, keep_early=False):
+    report = scan_archive(project, keep_early=keep_early)
     project = Path(report['project'])
+    current = any(row['reason'] == 'already_current' for row in report['issues'])
+    if keep_early:
+        require('legacy-0.2' in report['sources'], 'No legacy stage archive to convert')
     bindings = bindings or {}
     require(isinstance(bindings, dict), 'Bindings must be an object')
     if bindings and not report['sources'] and any(row['reason'] == 'already_current' for row in report['issues']):
@@ -255,6 +260,19 @@ def prepare_upgrade(project, bindings=None, *, recorded_project=None):
     early = _early_records(project, files, bindings)
     require(set(bindings) <= {row['import_id'] for row in early}, 'Unknown legacy identity binding')
     latest = {row['thread_id'] for row in stages if row['role'] == 'handover'}
+    if keep_early:
+        report['keep_early'] = True
+    if current and 'unit-3.0' in report['sources']:
+        store = _control(project)
+        require(not store.pending(), 'Project has unfinished archive work')
+        value, baseline = store.catalog_baseline()
+        report.update(mode='append', baseline=baseline)
+        # Preserve existing state, including drafts and current handovers.
+        latest.update(chat['thread_id'] for chat in value['chats'])
+        latest.update(read_json(store.safe(path))['thread_id'] for path in store.root.glob('*/.状态/state.json'))
+        existing = {row['unit_id'] for row in value.get('legacy_units', [])}
+        require(not existing.intersection(row['import_id'] for row in early),
+                'Source includes a previously imported unit; reconcile the duplicate before retirement')
     for item in early:
         if item['thread_id'] and item['thread_id'] not in latest:
             require(sum(peer['thread_id'] == item['thread_id'] for peer in early) == 1,
@@ -422,6 +440,16 @@ def _outputs(project, plan):
     pid = 'p-' + digest(encode([str(project), plan['plan_hash']]))[:32]
     value = dict(schema_version='inheritance-2', revision=1, project_id=pid, project_root=str(project),
                  known_projects=[], chats=[], materials=[], edges=[], legacy_units=[])
+    indexes = {}
+    if plan.get('mode') == 'append':
+        store = _control(project)
+        value, baseline = store.catalog_baseline()
+        require(baseline == plan['baseline'], 'Project changed after upgrade preview')
+        # Current chat directories are already verified by catalog_baseline.
+        indexes = read_json(store.project_baseline)['chat_indexes']
+        value.update(schema_version='inheritance-2', revision=value['revision'] + 1)
+        value.setdefault('legacy_units', [])
+        pid = value['project_id']
     states = {}
     for entry in plan['chats']:
         thread = entry['thread_id']
@@ -495,7 +523,6 @@ def _outputs(project, plan):
         records.append(row)
     for thread, state in states.items():
         outputs[f'{thread}/.状态/state.json'] = encode(state)
-    indexes = {}
     for thread in states:
         rendered = catalog.render_directories(value, chats[thread]['chat_key'])
         outputs.update(rendered)
@@ -503,7 +530,7 @@ def _outputs(project, plan):
     if not states:
         outputs.update(catalog.render_directories(value, None))
     cat = encode(value)
-    baseline = dict(schema_version=value['schema_version'], revision=1, catalog_sha256=digest(cat),
+    baseline = dict(schema_version=value['schema_version'], revision=value['revision'], catalog_sha256=digest(cat),
                     project_index_sha256=digest(outputs['项目目录.md']), chat_indexes=indexes,
                     kind='upgrade', transaction_ref=plan['plan_hash'])
     outputs['.状态/catalog.json'] = cat
@@ -629,12 +656,16 @@ def apply_upgrade(project, plan, approval):
                 return dict(status='committed', transaction_id=plan['plan_hash'], already_committed=True)
         if path.exists():
             previous = read_json(path)
-            require(previous['status'] == 'rolled_back' or previous['status'] == 'committed' and plan.get('mode') == 'bind',
+            require(previous['status'] == 'rolled_back' or previous['status'] == 'committed' and plan.get('mode') in ('bind', 'append'),
                     'Recover existing upgrade before another apply')
-        current = prepare_upgrade(store.project, plan.get('bindings'), recorded_project=plan.get('recorded_project'))
+        current = prepare_upgrade(store.project, plan.get('bindings'), recorded_project=plan.get('recorded_project'),
+                                  keep_early=plan.get('keep_early', False))
         require(current == plan and (current['sources'] or plan.get('mode') == 'bind'),
                 'Upgrade preview changed or no supported sources')
-        require(not any(issue['reason'] != 'unsupported_unit_archive' for issue in plan['issues']),
+        allowed_issues = {'unsupported_unit_archive'}
+        if plan.get('mode') == 'append':
+            allowed_issues.add('already_current')
+        require(all(issue['reason'] in allowed_issues for issue in plan['issues']),
                 'Unsupported or already-upgraded active archive')
         outputs, records = (_binding_outputs(store, plan) if plan.get('mode') == 'bind'
                             else _outputs(store.project, plan))
@@ -643,6 +674,9 @@ def apply_upgrade(project, plan, approval):
         for index, (relative, data) in enumerate(outputs.items()):
             old = store.safe(store.root / relative)
             before = old.read_bytes() if old.is_file() else None
+            if plan.get('mode') == 'append' and relative not in (
+                    '项目目录.md', '.状态/catalog.json', '.状态/project-baseline.json'):
+                require(before is None or before == data, f'Imported archive entry would overwrite existing data: {relative}')
             for key, payload in (('before', before), ('after', data)):
                 if payload is not None:
                     store.write(base / key / str(index), payload)
@@ -694,6 +728,8 @@ def main(argv=None):
     subs = parser.add_subparsers(dest='operation', required=True)
     preview = subs.add_parser('preview')
     preview.add_argument('--bindings-file', type=Path)
+    preview.add_argument('--keep-early', action='store_true',
+                         help='Convert the legacy stage archive and keep the separate early archive in place')
     preview.add_argument('--copied-from', type=Path, help='Original host of an isolated archive copy')
     apply = subs.add_parser('apply')
     apply.add_argument('--plan-file', required=True, type=Path)
@@ -706,7 +742,7 @@ def main(argv=None):
     try:
         if args.operation == 'preview':
             result = prepare_upgrade(args.project, read_json(args.bindings_file) if args.bindings_file else None,
-                                     recorded_project=args.copied_from)
+                                     recorded_project=args.copied_from, keep_early=args.keep_early)
         elif args.operation == 'apply':
             result = apply_upgrade(args.project, read_json(args.plan_file), read_json(args.approval_file))
         elif args.operation == 'recover':

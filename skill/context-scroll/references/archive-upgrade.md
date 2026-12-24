@@ -1,6 +1,6 @@
 # 旧档案升级
 
-用户明确调用 `$context-scroll 升级档案` 时，在宿主项目使用同目录下的 `scripts/archive_upgrade.py`。当前支持旧阶段 0.2 和上下文单元协议 3.0。两种输入可以同批升级。预览和状态只读。升级调用不启动监控、整理、继承或压缩。
+用户明确调用 `$context-scroll 升级档案` 时，在宿主项目使用同目录下的 `scripts/archive_upgrade.py`。当前支持旧阶段 0.2 和上下文单元协议 3.0。两种输入可以同批升级。项目已有新版目录时，预览会把仍在独立目录中的 3.0 档案列为补导来源，保留新版接手、固定单元、项目身份与已发布记录。预览和状态只读。升级调用不启动监控、整理、继承或压缩。
 
 | 动作 | 参数 |
 | --- | --- |
@@ -16,6 +16,8 @@
 ### 旧聊天的接续与补证
 
 完成升级后，正常使用 `$context-scroll 整理` 和 `$context-scroll 继承`。在原聊天调用整理，若 store status 返回 `imported_predecessor`，读取其稿件作为上一版接手。覆盖里的 `previous_unit_id` 填该记录的 `import_id`，`previous_successful_anchor` 填已核实的 `cutoff_ref`。截止点缺失时写 null，使用 bootstrap 覆盖，保留 `history_sources`、`known_gaps` 及 `scope_confirmation`，明确本轮范围。首次成功发布后用普通新版前驱。
+
+想在原聊天接续 0.2 的已发布接手，同时先保留旁边的 3.0 目录，可用 preview --keep-early。这个预览转换项目共用的 0.2 目录登记及各条可核实的 0.2 正式前驱，保留独立 3.0 目录。转换共用登记需要用户明确确认这一预览。完成后按当前聊天的 imported_predecessor 建新版批次，并记录保留独立旧目录的指示。之后可执行普通 preview 补导 3.0。补导时与已有接手同 UUID 的早期稿会登记为历史单元，原有接手仍用于接续。
 
 早期旧稿身份未知时仍可按新版范围选读。证据到手后，用 `preview --bindings-file <JSON>` 预览绑定，键为导入 ID，值含 `thread_id`、`identity_ref`、`message_ref`、`user_text`。只有核实精确截止时才提供 `cutoff_ref` 和 `cutoff_evidence`。绑定同样按预览批准并以 apply 执行。已有正式接手的聊天保留当前稿，补绑历史资料不替换它。
 

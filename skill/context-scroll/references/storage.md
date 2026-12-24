@@ -8,7 +8,7 @@ begin增加可选`--protect-compaction`。正常蒸馏技能要求该参数，�
 
 coverage可带mode，continuous表示连续阶段，first_visible表示首次完整可见，bootstrap表示摘要/断档补录。bootstrap要求history_sources、known_gaps及真实scope_confirmation。正文职责和两官核验范围见bootstrap.md。覆盖元数据仍共同绑定候选集合，不能写完批准后再改。
 
-独立的旧对话上下文迁移目录存在时，新版 begin 可接收 coverage.legacy_archive_instruction。该对象包含 decision（固定为 leave_in_place）、用户原话 user_text 与实际消息定位 message_ref。用户明确保留旧目录或跳过升级时才填写，由本批覆盖记录留痕。旧目录原样保存。本次范围仍须独立核定，已有新版前驱与发布校验继续生效。现有升级器在存在新版项目目录时会拒绝再次导入旧目录，合并并存档案需后续支持。
+独立的旧对话上下文迁移目录存在时，新版 begin 可接收 coverage.legacy_archive_instruction。该对象包含 decision（固定为 leave_in_place）、用户原话 user_text 与实际消息定位 message_ref。用户明确保留旧目录或跳过升级时才填写，由本批覆盖记录留痕。旧目录原样保存。本次范围仍须独立核定，已有新版前驱与发布校验继续生效。可用档案升级预览把保留的 3.0 目录补入已建立的新版项目。
 
 仅定义本地存储操作，不是技能自动执行入口。源码版本与实际安装版本分别核对；显式调用由SKILL.md控制。程序不整理语义、不启动检查官、不判断用户是否真的批准。
 
